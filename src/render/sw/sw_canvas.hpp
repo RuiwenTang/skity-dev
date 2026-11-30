@@ -138,6 +138,12 @@ class SWCanvas : public Canvas {
 
   void OnFlush() override;
 
+  // Recorded-op replay boundaries (DisplayList::Draw): entering a scope
+  // switches captureable draws to deferred blending, leaving it flushes the
+  // batch. Nesting is reflected by paired calls.
+  void OnBeginPlaybackScope() override;
+  void OnEndPlaybackScope() override;
+
   uint32_t OnGetWidth() const override;
 
   uint32_t OnGetHeight() const override;
@@ -168,12 +174,129 @@ class SWCanvas : public Canvas {
   std::unique_ptr<SWSpanBrush> CreateBrushFromDescriptor(
       const BrushDescriptor& descriptor, std::vector<Span> const& spans);
 
-  // Worker-safe job blending: clip composition (per-row over const clip
-  // data), the solid fast path, and the brush. Jobs own disjoint spans;
-  // descriptor/paint/clip are read-only.
-  void BlendBandSpans(std::vector<Span> const& raw_spans,
-                      const BrushDescriptor& descriptor, Paint const& paint,
-                      bool stroke);
+  // Worker-safe span blending: clip composition (per-row over const clip
+  // data), the solid fast path, then the brush with a descriptor resolved
+  // only when the fast path declines. The clip is passed explicitly: the
+  // immediate path hands the current state's clip, a captured task hands
+  // its draw-time snapshot (the state stack may have moved on by blend
+  // time). bounds feeds the descriptor's layer-local matrices.
+  void BlendBandSpans(std::vector<Span> const& raw_spans, Paint const& paint,
+                      bool stroke,
+                      std::shared_ptr<const RasterClip> const& clip,
+                      Rect const& bounds);
+
+  // Blends an A8 glyph mask window (already clipped to the scan window and
+  // the surface edges): the run-encoded clip composes its coverage into the
+  // mask per row when present, otherwise the window blends as one rect.
+  // Shared by the immediate glyph path and deferred glyph-mask tasks.
+  void BlendGlyphMaskWindow(const uint8_t* mask, size_t stride, int32_t x,
+                            int32_t y, int32_t width, int32_t height,
+                            PMColor color_pm, uint8_t global_alpha,
+                            BlendMode blend,
+                            std::shared_ptr<const RasterClip> const& clip);
+
+  // One deferred blend of a captured draw. Tasks are pairwise disjoint in
+  // pixels (a capture intersecting a pending task flushes the batch first),
+  // so a batch blends in any order while staying bit-identical to the
+  // op-by-op serial blend.
+  struct ShapeBlendTask {
+    std::vector<Span> spans;
+    // Paint copy for the non-solid path (its shader / color filter
+    // shared_ptrs keep every referenced object alive until the task
+    // blends). Solid tasks leave it default-constructed: capture must stay
+    // cheap, and the resolved fields below carry everything the solid
+    // blend needs.
+    Paint paint;
+    BlendMode blend = BlendMode::kSrcOver;
+    bool stroke = false;
+    std::shared_ptr<const RasterClip> clip;
+    // Solid fast path, resolved ONCE here on the replay thread - the same
+    // single color resolution the serial DoBrush makes per draw. Resolving
+    // at flush time instead would run the color-space machinery (shared_ptr
+    // atomics on the interned sRGB) once per band slice, contended across
+    // workers, which measured slower than the serial flush. No shader and
+    // no color filter, so the brush fallback needs nothing else from the
+    // paint.
+    bool solid_resolved = false;
+    Color4f solid_color{};
+    // Frozen at capture for shader / color-filter draws: the descriptor
+    // folds the draw's CurrentTransform() into the gradient and image
+    // inverse mappings, which differs per op - it cannot be re-derived at
+    // flush time when the replay has moved on to later ops' matrices.
+    BrushDescriptor descriptor;
+  };
+
+  // Deferred A8 glyph mask blend. mask points into a process-wide atlas
+  // page (pages are never freed and an entry is immutable once written), so
+  // the raw pointer stays valid until the task blends.
+  struct GlyphMaskTask {
+    const uint8_t* mask = nullptr;
+    size_t stride = 0;
+    int32_t x = 0;
+    int32_t y = 0;
+    int32_t width = 0;
+    int32_t height = 0;
+    PMColor color_pm = 0;
+    uint8_t global_alpha = 255;
+    BlendMode blend = BlendMode::kSrcOver;
+    std::shared_ptr<const RasterClip> clip;
+  };
+
+  struct PendingTask {
+    enum class Kind { kShape, kGlyphMask };
+
+    Kind kind = Kind::kShape;
+    // Device-space write bounds: the paint-order guard (an overlapping
+    // capture flushes first) and the flush scheduler (pixel accounting,
+    // oversized-task row splitting) read it.
+    Rect bounds{};
+    ShapeBlendTask shape;
+    GlyphMaskTask glyph_mask;
+  };
+
+  // True when a draw inside a playback scope can defer its blend into the
+  // pending batch (playback scope active and the parallel executor
+  // available). The scan itself always runs on the calling thread.
+  bool ShouldCaptureBlend() const {
+    return playback_scope_depth_ > 0 && context_->ParallelEnabled() &&
+           context_->ThreadCount() > 1;
+  }
+
+  void CaptureShapeBlend(std::vector<Span> spans, ShapeBlendTask shape,
+                         Rect const& blend_bounds);
+
+  void CaptureGlyphMask(const uint8_t* mask, size_t stride, int32_t x,
+                        int32_t y, int32_t width, int32_t height,
+                        PMColor color_pm, uint8_t global_alpha,
+                        BlendMode blend);
+
+  // Adds the just-pushed task's index to every row band its bounds span
+  // (see pending_bands_).
+  void RegisterPendingTask();
+
+  // Blends every pending task and clears the batch: workers claim
+  // contiguous row-band ranges and replay every task registered in their
+  // bands in op order, blending only the slice inside the band. Overlapping
+  // tasks share bands, so they blend sequentially in record order on one
+  // worker - paint order holds by construction, with no overlap checks and
+  // no flush boundaries inside the scope. Parallel when the aggregate pixel
+  // count passes the admission gate; the serial fallback walks the same
+  // bands, so output is bit-identical either way.
+  void FlushPendingTasks();
+
+  // Blends one span slice of a shape task (the whole span list for the
+  // unsplit call). Worker-safe: reads only the task and its clip snapshot.
+  void BlendShapeTaskSlice(ShapeBlendTask const& shape, Rect const& bounds,
+                           const Span* spans, size_t count);
+
+  // Blends the rows of one glyph-mask task that fall inside the band.
+  void BlendGlyphTaskSlice(PendingTask const& task, int32_t band_y0,
+                           int32_t band_y1);
+
+  // Blends every slice of one task that falls inside the band rows, in the
+  // order the tasks were captured (op order).
+  void BlendTaskInBand(PendingTask const& task, int32_t band_y0,
+                       int32_t band_y1);
 
   State* CurrentState() { return &state_stack_.back(); }
 
@@ -295,6 +418,18 @@ class SWCanvas : public Canvas {
   // Holds the target-resolved blend filter for the in-flight brush; brushes
   // keep a raw pointer, so the replacement must outlive GenerateBrush.
   std::shared_ptr<ColorFilter> resolved_color_filter_;
+  // Deferred-blend batch state (see ShouldCaptureBlend/FlushPendingTasks).
+  uint32_t playback_scope_depth_ = 0;
+  std::vector<PendingTask> pending_tasks_;
+  size_t pending_task_bytes_ = 0;
+  // Band replay index: pending task indexes bucketed into row bands of
+  // kBlendBandRows device rows, in op order per band. A flush worker owns
+  // contiguous bands and replays their task lists in order, blending only
+  // the slice inside the band rows - overlapping tasks share a band and
+  // blend sequentially on one worker, preserving paint order. Cleared on
+  // every flush.
+  static constexpr int32_t kBlendBandRows = 32;
+  std::vector<std::vector<uint32_t>> pending_bands_;
 };
 
 }  // namespace skity

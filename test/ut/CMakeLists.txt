@@ -106,6 +106,7 @@ add_executable(skity_unit_test
     render/sw_accel_test.cc
     render/sw_context_test.cc
     render/sw_band_parallel_test.cc
+    render/sw_dl_batch_test.cc
     render/sw_coverage_test.cc
     render/sw_raster_clip_test.cc
     render/hw/hw_buffer_layout_test.cc

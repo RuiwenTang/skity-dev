@@ -616,6 +616,138 @@ void BM_SWBandSweepCurveParallel(benchmark::State& state) {
   RunBandSweep(state, true, true);
 }
 
+// DisplayList replay batching: a recorded frame of ten thousand small rects
+// (each far below the per-draw admission) is replayed through
+// DisplayList::Draw. Inside a playback scope the batch aggregates the tiny
+// draws into one parallel dispatch; without it every draw blends serially
+// on the replay thread. This is the many-small-draws case the per-draw
+// blend-band executor cannot reach.
+void RunDisplayListSmallRects(benchmark::State& state, bool parallel) {
+  constexpr int kRows = 100;
+  constexpr int kCols = 100;
+  skity::PictureRecorder recorder;
+  skity::DisplayListBuildOptions options;
+  recorder.BeginRecording(skity::Rect::MakeWH(1000.f, 800.f), options);
+  auto recording = recorder.GetRecordingCanvas();
+  skity::Paint paint;
+  paint.SetColor(skity::Color_BLUE);
+  paint.SetAntiAlias(true);
+  for (int r = 0; r < kRows; r++) {
+    for (int c = 0; c < kCols; c++) {
+      recording->DrawRect(
+          skity::Rect::MakeXYWH(static_cast<float>(c * 10),
+                                static_cast<float>(r * 8), 6.f, 5.f),
+          paint);
+    }
+  }
+  auto display_list = recorder.FinishRecording();
+
+  skity::Bitmap bitmap(1000, 800, skity::AlphaType::kPremul_AlphaType);
+  auto canvas = skity::Canvas::MakeSoftwareCanvas(&bitmap);
+  ParallelToggle toggle(parallel);
+  for (auto _ : state) {
+    display_list->Draw(canvas.get());
+    benchmark::ClobberMemory();
+  }
+  long painted = 0;
+  for (uint32_t y = 0; y < bitmap.Height(); y++)
+    for (uint32_t x = 0; x < bitmap.Width(); x++)
+      if (bitmap.GetPixel(x, y) != 0) painted++;
+  state.SetLabel((parallel ? "dl-batch " : "dl-serial ") +
+                 std::to_string(painted));
+}
+
+void BM_SWDisplayListSmallRectsSerial(benchmark::State& state) {
+  RunDisplayListSmallRects(state, false);
+}
+
+void BM_SWDisplayListSmallRectsParallel(benchmark::State& state) {
+  RunDisplayListSmallRects(state, true);
+}
+
+// A mixed frame: one fullscreen translucent background (the oversized task
+// the flush scheduler row-splits), a grid of small solid rects, small
+// gradient rects and a text run - the shape mix of a UI frame.
+void RunDisplayListMixedFrame(benchmark::State& state, bool parallel) {
+  skity::PictureRecorder recorder;
+  skity::DisplayListBuildOptions options;
+  recorder.BeginRecording(skity::Rect::MakeWH(1000.f, 800.f), options);
+  auto recording = recorder.GetRecordingCanvas();
+
+  skity::Paint bg;
+  bg.SetAntiAlias(true);
+  bg.SetColor(skity::ColorSetARGB(90, 30, 60, 120));
+  recording->DrawRect(skity::Rect::MakeWH(1000.f, 800.f), bg);
+
+  skity::Paint solid;
+  solid.SetAntiAlias(true);
+  solid.SetColor(skity::ColorSetARGB(200, 200, 40, 90));
+  for (int r = 0; r < 60; r++) {
+    for (int c = 0; c < 80; c++) {
+      recording->DrawRect(
+          skity::Rect::MakeXYWH(static_cast<float>(c * 12),
+                                static_cast<float>(r * 13), 6.f, 5.f),
+          solid);
+    }
+  }
+
+  const skity::Vec4 colors[] = {
+      skity::Vec4{0.9f, 0.2f, 0.3f, 1.f},
+      skity::Vec4{0.2f, 0.9f, 0.4f, 0.7f},
+      skity::Vec4{0.3f, 0.3f, 0.9f, 1.f},
+  };
+  skity::Paint gradient;
+  gradient.SetAntiAlias(true);
+  for (int i = 0; i < 40; i++) {
+    skity::Rect rect =
+        skity::Rect::MakeXYWH(20.f + i * 24.f, 780.f, 14.f, 16.f);
+    skity::Point pts[] = {
+        {rect.Left(), rect.Top(), 0.f, 1.f},
+        {rect.Right(), rect.Bottom(), 0.f, 1.f},
+    };
+    gradient.SetShader(skity::Shader::MakeLinear(pts, colors, nullptr, 3,
+                                                 skity::TileMode::kClamp, 0));
+    recording->DrawRect(rect, gradient);
+  }
+
+  if (auto typeface = skity::Typeface::GetDefaultTypeface()) {
+    skity::Paint text_paint;
+    text_paint.SetAntiAlias(true);
+    text_paint.SetTypeface(typeface);
+    text_paint.SetTextSize(20.f);
+    text_paint.SetColor(skity::Color_BLACK);
+    auto blob = skity::TextBlobBuilder().BuildTextBlob(
+        "dl batch frame text 0123456789", text_paint);
+    if (blob) {
+      recording->DrawTextBlob(blob.get(), 10.f, 60.f, text_paint);
+      recording->DrawTextBlob(blob.get(), 10.f, 100.f, text_paint);
+    }
+  }
+  auto display_list = recorder.FinishRecording();
+
+  skity::Bitmap bitmap(1000, 800, skity::AlphaType::kPremul_AlphaType);
+  auto canvas = skity::Canvas::MakeSoftwareCanvas(&bitmap);
+  ParallelToggle toggle(parallel);
+  for (auto _ : state) {
+    display_list->Draw(canvas.get());
+    benchmark::ClobberMemory();
+  }
+  long painted = 0;
+  for (uint32_t y = 0; y < bitmap.Height(); y++)
+    for (uint32_t x = 0; x < bitmap.Width(); x++)
+      if (bitmap.GetPixel(x, y) != 0) painted++;
+  state.SetLabel((parallel ? "dl-batch " : "dl-serial ") +
+                 std::to_string(painted));
+}
+
+void BM_SWDisplayListMixedFrameSerial(benchmark::State& state) {
+  RunDisplayListMixedFrame(state, false);
+}
+
+void BM_SWDisplayListMixedFrameParallel(benchmark::State& state) {
+  RunDisplayListMixedFrame(state, true);
+}
+
 }  // namespace
 
 BENCHMARK(BM_SWBandSweepSerial)
@@ -646,3 +778,7 @@ BENCHMARK(BM_SWBandSweepCurveParallel)
     ->Arg(512)
     ->Arg(1024)
     ->Arg(1920);
+BENCHMARK(BM_SWDisplayListSmallRectsSerial)->Unit(benchmark::kMicrosecond);
+BENCHMARK(BM_SWDisplayListSmallRectsParallel)->Unit(benchmark::kMicrosecond);
+BENCHMARK(BM_SWDisplayListMixedFrameSerial)->Unit(benchmark::kMicrosecond);
+BENCHMARK(BM_SWDisplayListMixedFrameParallel)->Unit(benchmark::kMicrosecond);

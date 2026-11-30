@@ -66,10 +66,11 @@ class SKITY_API SWContext {
   void SetAccelEnabled(bool enabled);
 
   /**
-   * @brief Whether draw-level band parallelism may be used.
+   * @brief Whether parallel blending may be used.
    *
-   * Off by default; reserved for the M4 band-parallel executor. No code
-   * consumes this flag yet.
+   * On by default. Consumed by the per-draw blend-band executor and, inside
+   * a DisplayList playback scope, by the capture-task batch (which also
+   * gates on the aggregate area below).
    *
    * @return true when parallel execution is enabled.
    */
@@ -100,16 +101,16 @@ class SKITY_API SWContext {
   void SetThreadCount(uint32_t count);
 
   /**
-   * @brief Minimum draw size (in pixels of the bounds-clip intersection)
-   * for single-draw band parallelism to be considered.
+   * @brief Minimum blend size (in pixels) for parallel dispatch.
    *
-   * Draws below this area run on the calling thread unconditionally: the
-   * fixed cost of dispatching workers exceeds any gain on small draws.
-   * The default (4096 = 64x64) will be re-derived from the serial-vs-
-   * band benchmark sweep once the M4 executor lands; per-deployment
-   * workloads (large-path heavy vs small-draw heavy) may want their own
-   * value. Consumed by the M4 band-parallel executor; no code reads it
-   * yet.
+   * Two gates read it: the per-draw blend-band executor compares the
+   * bounds-clip intersection of one draw; the DisplayList capture-task
+   * batch compares the aggregate pixel count of a pending batch (many
+   * draws below the per-draw threshold jointly cross it). Draws below the
+   * threshold blend on the calling thread: the fixed cost of dispatching
+   * workers exceeds any gain. The default (4096 = 64x64) was picked from
+   * the serial-vs-band benchmark sweep; per-deployment workloads
+   * (large-path heavy vs small-draw heavy) may want their own value.
    *
    * @return the area threshold in pixels.
    */

@@ -106,6 +106,11 @@ class SKITY_API DisplayList {
   std::vector<Rect> SearchNonOverlappingDrawnRects(const Rect& rect) const;
 
  private:
+  // RAII notification to the target canvas that a recorded op stream is
+  // being replayed (Canvas::OnBegin/OnEndPlaybackScope, reachable through
+  // this class's friendship with Canvas). Defined in display_list.cc.
+  class PlaybackScopeGuard;
+
   void PreparePathCaches();
   void SetRTree(std::unique_ptr<DisplayListRTree> rtree);
 

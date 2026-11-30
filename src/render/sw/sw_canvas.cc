@@ -38,6 +38,10 @@
 
 namespace skity {
 namespace {
+// Deferred-blend batch watermark: a capture beyond this flushes early so a
+// long replay cannot pile up unbounded span memory between flush points.
+constexpr size_t kMaxPendingTaskBytes = 1u << 22;  // 4 MiB
+
 constexpr ColorType ToColorType(BitmapFormat bitmap_format) {
   switch (bitmap_format) {
     case BitmapFormat::kBGRA8:
@@ -274,6 +278,51 @@ void SWCanvas::RasterAndBlend(Path const& path, Matrix const& transform,
   SWRaster raster;
   raster.RastePath(path, transform, clip_bounds);
   auto& spans = raster.CurrentSpans();
+  if (spans.empty()) {
+    return;
+  }
+
+  if (ShouldCaptureBlend()) {
+    // Inside a playback scope the blend defers into the pending batch: the
+    // scan output and the draw-time clip snapshot are frozen here, and the
+    // flush replays every pending task through row-band workers. Paint
+    // order holds by construction: overlapping draws register into the
+    // same bands and blend sequentially in record order on one worker, so
+    // nothing has to flush for an overlap - only the watermark and the
+    // uncapturable immediate writes below flush early.
+    Rect blend_bounds = raster.GetBounds();
+    if (!blend_bounds.Intersect(clip_bounds)) {
+      return;
+    }
+    if (pending_task_bytes_ >= kMaxPendingTaskBytes) {
+      FlushPendingTasks();
+    }
+    // Mirror the solid fast path's eligibility so its color resolves once
+    // here (the same single GetFillColor the serial DoBrush makes) instead
+    // of once per band slice inside the parallel flush.
+    ShapeBlendTask shape;
+    shape.blend = paint.GetBlendMode();
+    shape.stroke = stroke;
+    shape.clip = CurrentState()->clip;
+    if (!paint.GetShader() && !paint.GetColorFilter() &&
+        bitmap_->GetAlphaType() == AlphaType::kPremul_AlphaType &&
+        bitmap_->GetColorType() == ColorType::kRGBA
+#ifdef SKITY_SW_ACCEL
+        && sw_accel::SupportsSolidMode(paint.GetBlendMode())
+#endif
+    ) {
+      shape.solid_resolved = true;
+      const auto& bitmap_space = bitmap_->GetPixmap()->GetColorSpace();
+      shape.solid_color = stroke ? paint.GetStrokeColor(bitmap_space)
+                                 : paint.GetFillColor(bitmap_space);
+    } else {
+      shape.paint = paint;
+      shape.descriptor = MakeBrushDescriptor(paint, stroke, raster.GetBounds());
+    }
+    CaptureShapeBlend(std::vector<Span>(spans.begin(), spans.end()),
+                      std::move(shape), blend_bounds);
+    return;
+  }
 
   uint32_t workers = context_->ThreadCount();
   bool worth_parallel =
@@ -319,13 +368,14 @@ void SWCanvas::RasterAndBlend(Path const& path, Matrix const& transform,
       }
     }
 
-    auto descriptor = MakeBrushDescriptor(paint, stroke, raster.GetBounds());
+    auto clip = CurrentState()->clip;
     SWThreadPool::Get()->RunJobs(
         jobs, workers,
-        [this, &spans, &bounds, &descriptor, &paint, stroke](uint32_t index) {
+        [this, &spans, &bounds, &paint, stroke, &clip,
+         &raster](uint32_t index) {
           std::vector<Span> job_spans(spans.begin() + bounds[index],
                                       spans.begin() + bounds[index + 1]);
-          BlendBandSpans(job_spans, descriptor, paint, stroke);
+          BlendBandSpans(job_spans, paint, stroke, clip, raster.GetBounds());
         });
     return;
   }
@@ -334,11 +384,12 @@ void SWCanvas::RasterAndBlend(Path const& path, Matrix const& transform,
 }
 
 void SWCanvas::BlendBandSpans(std::vector<Span> const& raw_spans,
-                              const BrushDescriptor& descriptor,
-                              Paint const& paint, bool stroke) {
+                              Paint const& paint, bool stroke,
+                              std::shared_ptr<const RasterClip> const& clip,
+                              Rect const& bounds) {
   std::vector<Span> clipped;
   std::vector<Span> const* spans = nullptr;
-  if (const auto& clip = state_stack_.back().clip) {
+  if (clip) {
     // Per-row composition over the const run-encoded clip: jobs touch
     // disjoint spans, so this is lock-free.
     clipped = ClipSpans(*clip, raw_spans);
@@ -356,8 +407,307 @@ void SWCanvas::BlendBandSpans(std::vector<Span> const& raw_spans,
   }
 #endif
 
+  // The descriptor resolves only when the solid fast path declined, so a
+  // solid fill resolves its paint color once per draw - identical to the
+  // serial DoBrush.
+  auto descriptor = MakeBrushDescriptor(paint, stroke, bounds);
   auto brush = CreateBrushFromDescriptor(descriptor, *spans);
   brush->Brush();
+}
+
+void SWCanvas::OnBeginPlaybackScope() { playback_scope_depth_++; }
+
+void SWCanvas::OnEndPlaybackScope() {
+  if (playback_scope_depth_ > 0) {
+    playback_scope_depth_--;
+  }
+  if (playback_scope_depth_ == 0) {
+    // Leaving the outermost replay scope: the target bitmap becomes
+    // observable again, so nothing may stay deferred.
+    FlushPendingTasks();
+  }
+}
+
+void SWCanvas::RegisterPendingTask() {
+  const uint32_t index = static_cast<uint32_t>(pending_tasks_.size() - 1);
+  const Rect& bounds = pending_tasks_[index].bounds;
+  if (pending_bands_.empty()) {
+    pending_bands_.resize(
+        (static_cast<int32_t>(bitmap_->Height()) + kBlendBandRows - 1) /
+        kBlendBandRows);
+  }
+  const int32_t band_count = static_cast<int32_t>(pending_bands_.size());
+  int32_t first =
+      std::max<int32_t>(0, static_cast<int32_t>(bounds.Top()) / kBlendBandRows);
+  int32_t last = std::min<int32_t>(
+      band_count - 1,
+      static_cast<int32_t>(bounds.Bottom() - 1.f) / kBlendBandRows);
+  for (int32_t band = first; band <= last; band++) {
+    pending_bands_[band].push_back(index);
+  }
+}
+
+void SWCanvas::CaptureShapeBlend(std::vector<Span> spans, ShapeBlendTask shape,
+                                 Rect const& blend_bounds) {
+  pending_task_bytes_ += spans.size() * sizeof(Span) + sizeof(PendingTask);
+  PendingTask task;
+  task.kind = PendingTask::Kind::kShape;
+  task.bounds = blend_bounds;
+  shape.spans = std::move(spans);
+  task.shape = std::move(shape);
+  pending_tasks_.push_back(std::move(task));
+  RegisterPendingTask();
+}
+
+void SWCanvas::CaptureGlyphMask(const uint8_t* mask, size_t stride, int32_t x,
+                                int32_t y, int32_t width, int32_t height,
+                                PMColor color_pm, uint8_t global_alpha,
+                                BlendMode blend) {
+  pending_task_bytes_ += sizeof(PendingTask);
+  PendingTask task;
+  task.kind = PendingTask::Kind::kGlyphMask;
+  task.bounds =
+      Rect::MakeXYWH(static_cast<float>(x), static_cast<float>(y),
+                     static_cast<float>(width), static_cast<float>(height));
+  task.glyph_mask.mask = mask;
+  task.glyph_mask.stride = stride;
+  task.glyph_mask.x = x;
+  task.glyph_mask.y = y;
+  task.glyph_mask.width = width;
+  task.glyph_mask.height = height;
+  task.glyph_mask.color_pm = color_pm;
+  task.glyph_mask.global_alpha = global_alpha;
+  task.glyph_mask.blend = blend;
+  task.glyph_mask.clip = CurrentState()->clip;
+  pending_tasks_.push_back(std::move(task));
+  RegisterPendingTask();
+}
+
+void SWCanvas::BlendGlyphMaskWindow(
+    const uint8_t* mask, size_t stride, int32_t x, int32_t y, int32_t width,
+    int32_t height, PMColor color_pm, uint8_t global_alpha, BlendMode blend,
+    std::shared_ptr<const RasterClip> const& clip) {
+  auto* bitmap_addr = bitmap_->GetPixelAddr();
+  auto row_bytes = bitmap_->RowBytes();
+  auto surface_w = static_cast<int32_t>(bitmap_->Width());
+  auto surface_h = static_cast<int32_t>(bitmap_->Height());
+  if (clip && clip->HasRuns()) {
+    // The clip coverage varies per pixel: compose it into the glyph mask
+    // row by row (one staged clip row at a time) and blend the combined
+    // coverage.
+    std::vector<uint8_t> combined(static_cast<size_t>(width));
+    for (int32_t row = y; row < y + height; row++) {
+      StageClipRow(*clip, row, x, x + width, combined.data());
+      const uint8_t* glyph_row = mask + static_cast<size_t>(row - y) * stride;
+      for (int32_t i = 0; i < width; i++) {
+        combined[i] =
+            static_cast<uint8_t>(MulDiv255Round(glyph_row[i], combined[i]));
+      }
+#ifdef SKITY_SW_ACCEL
+      bool blended = false;
+      if (context_->AccelEnabled()) {
+        blended = sw_accel::BlendMaskRect(
+            blend, color_pm, global_alpha, bitmap_addr, row_bytes, surface_w,
+            surface_h, x, row, combined.data(), width, width, 1);
+      }
+      if (!blended)
+#endif
+      {
+        BlendGlyphMaskRect(combined.data(), width, x, row, width, 1,
+                           bitmap_addr, row_bytes, surface_w, surface_h,
+                           color_pm, global_alpha, blend);
+      }
+    }
+  } else {
+#ifdef SKITY_SW_ACCEL
+    bool blended = false;
+    if (context_->AccelEnabled()) {
+      blended = sw_accel::BlendMaskRect(
+          blend, color_pm, global_alpha, bitmap_addr, row_bytes, surface_w,
+          surface_h, x, y, mask, stride, width, height);
+    }
+    if (!blended)
+#endif
+    {
+      BlendGlyphMaskRect(mask, stride, x, y, width, height, bitmap_addr,
+                         row_bytes, surface_w, surface_h, color_pm,
+                         global_alpha, blend);
+    }
+  }
+}
+
+void SWCanvas::BlendShapeTaskSlice(ShapeBlendTask const& shape,
+                                   Rect const& bounds, const Span* spans,
+                                   size_t count) {
+  if (shape.solid_resolved) {
+    // The hot path: slices pass through as pointers, no per-slice vector.
+    std::vector<Span> clipped;
+    if (shape.clip) {
+      // ClipSpans consumes a vector: materialize the slice only when a
+      // run-encoded clip is present (the serial DoBrush allocs the same
+      // way).
+      std::vector<Span> slice(spans, spans + count);
+      clipped = ClipSpans(*shape.clip, slice);
+      if (clipped.empty()) {
+        return;
+      }
+      spans = clipped.data();
+      count = clipped.size();
+    }
+#ifdef SKITY_SW_ACCEL
+    if (context_->AccelEnabled() &&
+        sw_accel::FillSolidSpans(
+            shape.blend, ColorToPMColor(Color4fToColor(shape.solid_color)),
+            bitmap_->GetPixelAddr(), bitmap_->RowBytes(),
+            static_cast<int32_t>(bitmap_->Width()),
+            static_cast<int32_t>(bitmap_->Height()), spans, count)) {
+      return;
+    }
+#endif
+    // Same fallback the serial DoBrush takes for a solid fill: the
+    // resolved color through the plain solid brush (no color filter).
+    std::vector<Span> brush_spans(spans, spans + count);
+    auto brush = std::make_unique<SolidColorBrush>(
+        brush_spans, bitmap_, nullptr, shape.blend, shape.solid_color);
+    brush->Brush();
+    return;
+  }
+
+  // Shader / color-filter draws blend through the descriptor frozen at
+  // capture (see ShapeBlendTask::descriptor); the solid fast path never
+  // runs for them, so no accel call here either.
+  std::vector<Span> slice(spans, spans + count);
+  if (shape.clip) {
+    slice = ClipSpans(*shape.clip, slice);
+    if (slice.empty()) {
+      return;
+    }
+  }
+  auto brush = CreateBrushFromDescriptor(shape.descriptor, slice);
+  brush->Brush();
+}
+
+void SWCanvas::BlendGlyphTaskSlice(PendingTask const& task, int32_t band_y0,
+                                   int32_t band_y1) {
+  GlyphMaskTask const& glyph = task.glyph_mask;
+  const int32_t y0 = std::max(glyph.y, band_y0);
+  const int32_t y1 = std::min(glyph.y + glyph.height, band_y1);
+  if (y0 >= y1) {
+    return;
+  }
+  BlendGlyphMaskWindow(
+      glyph.mask + static_cast<size_t>(y0 - glyph.y) * glyph.stride,
+      glyph.stride, glyph.x, y0, glyph.width, y1 - y0, glyph.color_pm,
+      glyph.global_alpha, glyph.blend, glyph.clip);
+}
+
+// Blends every slice of one task that falls inside the band rows, in the
+// order the tasks were captured (op order).
+void SWCanvas::BlendTaskInBand(PendingTask const& task, int32_t band_y0,
+                               int32_t band_y1) {
+  if (task.kind == PendingTask::Kind::kGlyphMask) {
+    BlendGlyphTaskSlice(task, band_y0, band_y1);
+    return;
+  }
+  const std::vector<Span>& spans = task.shape.spans;
+  if (spans.empty()) {
+    return;
+  }
+  // Spans are row-sorted: the band's slice is one contiguous range.
+  const Span* begin_it =
+      std::lower_bound(spans.data(), spans.data() + spans.size(), band_y0,
+                       [](Span const& span, int32_t y) { return span.y < y; });
+  const Span* end_it =
+      std::lower_bound(begin_it, spans.data() + spans.size(), band_y1,
+                       [](Span const& span, int32_t y) { return span.y < y; });
+  if (end_it > begin_it) {
+    BlendShapeTaskSlice(task.shape, task.bounds, begin_it,
+                        static_cast<size_t>(end_it - begin_it));
+  }
+}
+
+void SWCanvas::FlushPendingTasks() {
+  if (pending_tasks_.empty()) {
+    return;
+  }
+
+  const int32_t band_count = static_cast<int32_t>(pending_bands_.size());
+  if (band_count == 0) {
+    pending_tasks_.clear();
+    pending_task_bytes_ = 0;
+    return;
+  }
+
+  // Exact per-band pixel counts: each task's row-sorted spans (or glyph
+  // window rows) walked once on the replay thread, so the band-to-worker
+  // assignment balances real coverage.
+  std::vector<int64_t> band_px(band_count, 0);
+  int64_t total_px = 0;
+  for (PendingTask const& task : pending_tasks_) {
+    if (task.kind == PendingTask::Kind::kShape) {
+      for (Span const& span : task.shape.spans) {
+        int32_t band = std::min<int32_t>(
+            band_count - 1, std::max<int32_t>(0, span.y / kBlendBandRows));
+        band_px[band] += span.len;
+        total_px += span.len;
+      }
+    } else {
+      GlyphMaskTask const& glyph = task.glyph_mask;
+      int32_t first = std::max<int32_t>(0, glyph.y / kBlendBandRows);
+      int32_t last = std::min<int32_t>(
+          band_count - 1, (glyph.y + glyph.height - 1) / kBlendBandRows);
+      const int32_t rows = last - first + 1;
+      const int64_t per_band =
+          static_cast<int64_t>(glyph.width) * glyph.height / rows;
+      for (int32_t band = first; band <= last; band++) {
+        band_px[band] += per_band;
+      }
+      total_px += static_cast<int64_t>(glyph.width) * glyph.height;
+    }
+  }
+
+  const uint32_t workers = context_->ThreadCount();
+  // Aggregate admission: many draws below the per-draw threshold jointly
+  // cross it, which is the point of batching. The gate reads the same
+  // SWContext knob as the per-draw path.
+  const bool parallel =
+      context_->ParallelEnabled() && workers > 1 &&
+      total_px >= static_cast<int64_t>(context_->MinParallelDrawArea());
+
+  // Contiguous band-to-worker assignment balanced by per-band pixels; the
+  // bands of one worker are walked top-down, each band's task list in op
+  // order.
+  const uint32_t jobs = parallel ? std::min<uint32_t>(workers, band_count) : 1;
+  const int64_t job_target = std::max<int64_t>(total_px / jobs, 1);
+  std::vector<int32_t> band_bounds(jobs + 1, band_count);
+  band_bounds[0] = 0;
+  uint32_t next = 1;
+  int64_t acc = 0;
+  for (int32_t band = 0; band < band_count && next < jobs; band++) {
+    acc += band_px[band];
+    if (acc >= static_cast<int64_t>(next) * job_target) {
+      band_bounds[next++] = band + 1;
+    }
+  }
+
+  SWThreadPool::Get()->RunJobs(
+      jobs, workers, [this, &band_bounds](uint32_t index) {
+        const int32_t first_band = band_bounds[index];
+        const int32_t last_band = band_bounds[index + 1];
+        for (int32_t band = first_band; band < last_band; band++) {
+          const int32_t band_y0 = band * kBlendBandRows;
+          const int32_t band_y1 = band_y0 + kBlendBandRows;
+          for (uint32_t task_index : pending_bands_[band]) {
+            BlendTaskInBand(pending_tasks_[task_index], band_y0, band_y1);
+          }
+        }
+      });
+
+  pending_tasks_.clear();
+  pending_task_bytes_ = 0;
+  for (auto& band : pending_bands_) {
+    band.clear();
+  }
 }
 
 void SWCanvas::OnDrawPath(const Path& path, const Paint& paint) {
@@ -419,6 +769,10 @@ void SWCanvas::OnDrawPaint(const Paint& paint) {
     PeekLayerStack()->canvas->DrawPaint(paint);
     return;
   }
+
+  // A full-surface fill blends immediately: every pending task may overlap
+  // it, so the batch flushes first.
+  FlushPendingTasks();
 
   Path path;
   path.AddRect(Rect::MakeWH(Width(), Height()));
@@ -678,55 +1032,23 @@ void SWCanvas::FillGlyphs(uint32_t count, const GlyphID* glyphs,
           const uint8_t* mask_ptr =
               mask.mask + static_cast<size_t>(y0 - glyph_top) * mask.stride +
               static_cast<size_t>(x0 - glyph_left);
-          const auto& clip = state_stack_.back().clip;
-          if (clip && clip->HasRuns()) {
-            // The clip coverage varies per pixel: compose it into the glyph
-            // mask row by row (one staged clip row at a time) and blend the
-            // combined coverage.
-            std::vector<uint8_t> combined(static_cast<size_t>(x1 - x0));
-            for (int32_t row = y0; row < y1; row++) {
-              StageClipRow(*clip, row, x0, x1, combined.data());
-              const uint8_t* glyph_row =
-                  mask_ptr + static_cast<size_t>(row - y0) * mask.stride;
-              for (int32_t i = 0; i < x1 - x0; i++) {
-                combined[i] = static_cast<uint8_t>(
-                    MulDiv255Round(glyph_row[i], combined[i]));
-              }
-#ifdef SKITY_SW_ACCEL
-              bool blended = false;
-              if (context_->AccelEnabled()) {
-                blended = sw_accel::BlendMaskRect(
-                    paint.GetBlendMode(), color_pm, global_alpha,
-                    bitmap_->GetPixelAddr(), bitmap_->RowBytes(), surface_w,
-                    surface_h, x0, row, combined.data(), x1 - x0, x1 - x0, 1);
-              }
-              if (!blended)
-#endif
-              {
-                BlendGlyphMaskRect(
-                    combined.data(), x1 - x0, x0, row, x1 - x0, 1,
-                    bitmap_->GetPixelAddr(), bitmap_->RowBytes(), surface_w,
-                    surface_h, color_pm, global_alpha, paint.GetBlendMode());
-              }
+          if (ShouldCaptureBlend()) {
+            // Deferred glyph-mask blend task: overlapping glyphs register
+            // into the same row band as the draws they overlap and blend
+            // in record order there, so no flush is needed for order. The
+            // atlas page holding the mask is never freed and the entry is
+            // immutable once written, so the raw pointer stays valid until
+            // the task blends.
+            if (pending_task_bytes_ >= kMaxPendingTaskBytes) {
+              FlushPendingTasks();
             }
-          } else {
-#ifdef SKITY_SW_ACCEL
-            bool blended = false;
-            if (context_->AccelEnabled()) {
-              blended = sw_accel::BlendMaskRect(
-                  paint.GetBlendMode(), color_pm, global_alpha,
-                  bitmap_->GetPixelAddr(), bitmap_->RowBytes(), surface_w,
-                  surface_h, x0, y0, mask_ptr, mask.stride, x1 - x0, y1 - y0);
-            }
-            if (!blended)
-#endif
-            {
-              BlendGlyphMaskRect(mask_ptr, mask.stride, x0, y0, x1 - x0,
-                                 y1 - y0, bitmap_->GetPixelAddr(),
-                                 bitmap_->RowBytes(), surface_w, surface_h,
-                                 color_pm, global_alpha, paint.GetBlendMode());
-            }
+            CaptureGlyphMask(mask_ptr, mask.stride, x0, y0, x1 - x0, y1 - y0,
+                             color_pm, global_alpha, paint.GetBlendMode());
+            continue;
           }
+          BlendGlyphMaskWindow(mask_ptr, mask.stride, x0, y0, x1 - x0, y1 - y0,
+                               color_pm, global_alpha, paint.GetBlendMode(),
+                               CurrentState()->clip);
         }
         continue;
       }
@@ -742,7 +1064,9 @@ void SWCanvas::FillGlyphs(uint32_t count, const GlyphID* glyphs,
   if (path_glyphs.empty()) {
     return;
   }
-  // Paths are only materialized for the glyphs the mask path rejected.
+  // Paths are only materialized for the glyphs the mask path rejected; they
+  // blend immediately (DoBrush), so any pending batch flushes first.
+  FlushPendingTasks();
   std::vector<GlyphID> path_ids;
   path_ids.reserve(path_glyphs.size());
   for (uint32_t k : path_glyphs) {
@@ -766,6 +1090,10 @@ void SWCanvas::FillGlyphs(uint32_t count, const GlyphID* glyphs,
 void SWCanvas::StrokeGlyphs(uint32_t count, const GlyphID* glyphs,
                             const float* position_x, const float* position_y,
                             const Font& font, const Paint& paint) {
+  // Stroke glyphs blend immediately (DoBrush per glyph): the pending batch
+  // flushes first, which also lands a captured fill pass of the same run in
+  // paint order before the stroke.
+  FlushPendingTasks();
   std::vector<const GlyphData*> glyphs_data(count);
   font.LoadGlyphPath(glyphs, count, glyphs_data.data());
   for (uint32_t k = 0; k < count; k++) {
@@ -867,7 +1195,10 @@ void SWCanvas::OnRestoreToCount(int saveCount) {
   }
 }
 
-void SWCanvas::OnFlush() {}
+void SWCanvas::OnFlush() {
+  // Explicit flush request: deferred blend work must land now.
+  FlushPendingTasks();
+}
 
 uint32_t SWCanvas::OnGetWidth() const { return bitmap_->Width(); }
 

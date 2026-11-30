@@ -1208,6 +1208,77 @@ clang-format 通过。
 静默回绕,必须在进入光栅化前钳制;(c) 全黑基线的 golden 绿不构成
 正确性证据,重录/新增 case 时基线内容必须目检。
 
+### M4 DisplayList 批并行(2026-11-30,capture-task + 行带重放)
+
+blend-band 单 draw 并行的结构性盲区:①`MinParallelDrawArea` 以下的
+draw 全串行,且每 draw 各起一轮 fork-join(池在 draw 间空闲);②文字
+不走 `RasterAndBlend`(A8 mask 逐 glyph 直发)。海量小 draw 帧(文字
+密集 UI,路径 A 的目标场景)此前在多线程上仍是串行帧。GPU 侧同构问题
+的产业答案=tile binning + tile 内按序重放(TBDR/blend2d),本切片把
+同一形状搬进 CPU 执行器。
+
+**最终形态(capture-task + 行带重放)**:
+
+- **拦截点**:`Canvas` 增两个默认 no-op virtual
+  `OnBeginPlaybackScope/OnEndPlaybackScope`(protected + friend
+  DisplayList;公共头必要改动,是唯一能让既有 `dl->Draw` 全部调用方
+  含 C ABI 透明受益的方式),`DisplayList::Draw` 两重载 RAII 包住回放;
+- **捕获**:`RasterAndBlend` 在 scope 内把「扫描产物 + draw 期 clip
+  快照(shared_ptr)」冻成任务返回;状态 fold 仍在调用线程逐 op 进行,
+  无需录制期状态物化或状态预扫描。**固色任务**(无 shader/filter)在
+  捕获期一次性解析颜色+blend(与串行 DoBrush 同次数),flush 热路径
+  纯 SIMD;**非固色任务捕获期冻结 BrushDescriptor**——descriptor 折叠
+  的 `CurrentTransform()` 逐 op 不同,flush 期重推会拿到最后一个 op 的
+  矩阵(此 bug 让 22 个 gradient/image/blur golden 挂过一版,靠
+  bit-exact 单测抓不到——单测场景矩阵不变,golden 内容矩阵多变);
+- **顺序=构造保证**:任务按 bounds 注册进行带(kBlendBandRows=32),
+  flush 时 worker 认领连续行带、按 op 序重放带内任务切片(spans 行
+  有序,切片=二分一段;glyph 窗口按行裁)。重叠 draw 落同一带、同一
+  worker、按序混合→无 overlap 检查、无回放内 flush 边界;不可捕获的
+  立即写(StrokeGlyphs/不合格 glyph 路径管线/OnDrawPaint/HandleFilter
+  输出/OnFlush)保持 flush-first;scope 出口清零;4MiB 水位防长回放
+  无界内存;
+- **flush 调度**:逐带像素精确计数(任务 spans 各走一遍)→连续贪心
+  分给 worker(每 worker 顺读一段任务内存);聚合像素过
+  `MinParallelDrawArea` 才并行,串行回退走同一 band walk(位一致);
+- **glyph 捕获**:`FillGlyphs` 的 ready-mask blend 抽成
+  `BlendGlyphMaskWindow`(立即/任务共用);mask 指向 atlas 页——页永不
+  释放、条目写入后不可变,裸指针跨 flush 窗口安全;gradient 文字走
+  不合格分支 flush+串行(与 kStrokeAndFill 的 stroke 先 flush 保持
+  绘制序)。
+
+**否决的中间形态**(均有实测数据):①overlap 即 flush + 逐任务
+bin-pack——PendingOverlaps 线性扫描 O(n²)(3 万 rect 4.5 亿次相交,
+profile `Rect::Intersect` 热点直指),换 32×32 网格后仍是文本帧杀手:
+glyph 互相重叠→逐 glyph 串行 flush,文字帧 +25%;②descriptor 惰性化
+(为省颜色解析)——与固色快路径不对称,且引发上述矩阵 bug;③超大
+draw 捕获期回退 per-draw 路径——行带重放下全屏 bg 按行自然摊到各带,
+无需特判。
+
+**实测(arm64,负载噪声 ±5%,探针固定迭代数同进程对比)**:
+- 文字帧(100/300 blob × 55 glyph,atlas 命中无扫描):1.0-1.1×
+  (blend 占比 ~95% 中每 glyph 摊到的绝对 blend 时间太小);
+- 混合帧(全屏 bg + 4800 小 rect + 渐变 + 文字):~1.0×(capture
+  ~330μs,并行 flush 收回 ~220μs);
+- 极端小 rect(30000 × 30px²):~1.0×(-3% 最差)——scan+固定成本占
+  ~88%(profile:main 线程 88% 在 RastePath,15 worker 全程 cvwait),
+  blend 份额 ~10% 是并行化理论上限;
+- 大 draw 不回退(per-draw 路径原样保留,Tiger 2.8-8.8× 不变)。
+**诚实结论**:回放批并行消除了「DL 帧并行度=0」的天花板,收益∝帧内
+blend 份额;海量微小 draw 的剩余瓶颈在 scan/每 op 固定成本(逐 op
+回放派发、path 构建、atlas 查找),那是扫描级并行的课题(维持 M4
+架构反转的否决记录)。
+
+**基础设施**:`test/ut/render/sw_dl_batch_test.cc` 8 项——0 容差三方
+对比(DL 并行 vs DL 串行 vs 立即模式同场景)、海量小 rect/混合/重叠
+半透明/SaveLayer/中途 clip(含 run-encoded clip 的 glyph staged
+rows)/文字 run/cull_rect 重载/门卫(开关/单线程/聚合面积不足);
+`BM_SWDisplayListSmallRects{Serial,Parallel}` +
+`BM_SWDisplayListMixedFrame{Serial,Parallel}`。
+验证:unit 1303+3skip;software golden-shape 115/115 × 双态
+(`ParallelEnabled` 翻转重建各跑一遍)+ golden-text 双态;TSAN
+(SWDisplayListBatch+SWBandParallel+SWCanvas)零报告;format/cpplint 过。
+
 ## 7. 性能预期(机制推算,待 M1 实测校准)
 
 > **校准状态(2026-11)**:以下为开工前的机制推算,现在有实测锚点了。

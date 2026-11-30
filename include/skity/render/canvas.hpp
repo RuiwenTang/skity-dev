@@ -422,6 +422,15 @@ class SKITY_API Canvas {
   virtual uint32_t OnGetWidth() const = 0;
   virtual uint32_t OnGetHeight() const = 0;
 
+  // Called by recorded-op replay (DisplayList::Draw) around the replayed op
+  // stream, with nesting reflected by paired calls. Canvases may use the
+  // boundary to defer and batch work that spans ops; the defaults do
+  // nothing, so replay remains op-by-op immediate. DisplayList is the only
+  // external caller (friend), so the notification stays non-public.
+  friend class DisplayList;
+  virtual void OnBeginPlaybackScope() {}
+  virtual void OnEndPlaybackScope() {}
+
   virtual bool NeedGlyphPath(Paint const& paint);
 
   virtual CanvasState* GetCanvasState() const { return canvas_state_.get(); }
