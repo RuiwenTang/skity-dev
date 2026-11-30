@@ -150,10 +150,13 @@ class SWCanvas : public Canvas {
   }
 
  private:
-  // Rasterizes path and blends the result, serially or as parallel bands
-  // (the M4 single-draw band executor). Bands are only taken when the
-  // parallel switch is on, more than one thread is configured, and the
-  // bounds-clip intersection is at least SWContext::MinParallelDrawArea().
+  // Rasterizes path and blends the result: the scan runs serially (its cost
+  // is ~1 ns/px; a draw's time lives in the blending writes at the memory
+  // bandwidth wall), then the row-sorted span list is split into
+  // pixel-balanced jobs blended in parallel when the admission gate passes
+  // (parallel switch on, more than one thread, bounds-clip intersection at
+  // least SWContext::MinParallelDrawArea()). Jobs own disjoint spans, so
+  // parallel blending is bit-identical to serial.
   void RasterAndBlend(Path const& path, Matrix const& transform,
                       Rect const& clip_bounds, Paint const& paint, bool stroke);
 
@@ -161,17 +164,16 @@ class SWCanvas : public Canvas {
                                       Rect const& bounds);
 
   // Worker-safe: pure construction from the resolved descriptor plus a
-  // per-band span view.
+  // per-job span view.
   std::unique_ptr<SWSpanBrush> CreateBrushFromDescriptor(
-      const BrushDescriptor& descriptor, std::vector<Span> const& spans,
-      Rect const& bounds);
+      const BrushDescriptor& descriptor, std::vector<Span> const& spans);
 
-  // Worker-safe band blending: clip composition (per-row over const clip
-  // data), the solid fast path, and the brush. Bands own disjoint device
-  // rows; descriptor/paint/clip are read-only.
+  // Worker-safe job blending: clip composition (per-row over const clip
+  // data), the solid fast path, and the brush. Jobs own disjoint spans;
+  // descriptor/paint/clip are read-only.
   void BlendBandSpans(std::vector<Span> const& raw_spans,
                       const BrushDescriptor& descriptor, Paint const& paint,
-                      bool stroke, Rect const& bounds);
+                      bool stroke);
 
   State* CurrentState() { return &state_stack_.back(); }
 

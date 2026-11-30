@@ -103,6 +103,14 @@ skity::Path MakeWavyQuadBlob() {
   return path;
 }
 
+skity::Path MakeBigCircle() {
+  // Conic circle: the standard curve-dense workload (conics are quaded by
+  // the rasterizer's front end); blend-band parallelism covers it too.
+  skity::Path path;
+  path.AddCircle(400.f, 300.f, 280.f);
+  return path;
+}
+
 void DrawScene(skity::Canvas* canvas, const skity::Path& path, int scene) {
   skity::Paint paint;
   paint.SetAntiAlias(true);
@@ -194,8 +202,9 @@ TEST(SWBandParallel, MatchesSerialOnLargeShapes) {
     skity::SWContext::Get()->SetThreadCount(threads);
     CompareSerialVsParallel(MakeBigTriangle(), 0, threads, 0, "triangle/solid");
     CompareSerialVsParallel(MakeStar(), 1, threads, 0, "star/gradient");
-    CompareSerialVsParallel(MakeWavyQuadBlob(), 2, threads, 0,
-                            "quads/serial-fallback");
+    CompareSerialVsParallel(MakeWavyQuadBlob(), 2, threads, 0, "quads/aa");
+    CompareSerialVsParallel(MakeBigCircle(), 0, threads, 0, "circle/solid");
+    CompareSerialVsParallel(MakeBigCircle(), 1, threads, 0, "circle/gradient");
   }
 }
 
@@ -205,7 +214,7 @@ TEST(SWBandParallel, FuzzRandomPathsMatchSerial) {
 
   uint32_t state = 0x20261130u;
   for (int round = 0; round < 40; round++) {
-    // Random polygon: long edges crossing many band boundaries.
+    // Random polygon mixing lines and quads.
     skity::Path path;
     int points = 3 + static_cast<int>(NextRandom(state) % 9);
     for (int i = 0; i < points; i++) {
@@ -213,6 +222,10 @@ TEST(SWBandParallel, FuzzRandomPathsMatchSerial) {
       float y = 20.f + static_cast<float>(NextRandom(state) % 560);
       if (i == 0) {
         path.MoveTo(x, y);
+      } else if (NextRandom(state) % 3 == 0) {
+        float cx = 40.f + static_cast<float>(NextRandom(state) % 720);
+        float cy = 20.f + static_cast<float>(NextRandom(state) % 560);
+        path.QuadTo(cx, cy, x, y);
       } else {
         path.LineTo(x, y);
       }

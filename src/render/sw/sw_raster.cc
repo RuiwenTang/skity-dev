@@ -430,16 +430,6 @@ void WalkEdges(SWEdge* prev_head, SWEdge* next_tail,
       update_next_next_y(edge->lower_y, y, &next_next_y);
     }
     update_next_next_y(edge->upper_y, y, &next_next_y);
-    // Replay the crossing perturbation over the active set: the serial scan
-    // discovers upcoming crossings at each row's end and seeds a forced
-    // 1/4-row subdivision into next_next_y. A band restart rebuilds that
-    // state from the edges alone, so without this replay the band's first
-    // row would skip the scheduled subdivision and its trapezoid split
-    // would differ. For the serial path this is an idempotent re-check.
-    for (SWEdge* active = prev_head->next; active != edge;
-         active = active->next) {
-      check_intersection(active, y, &next_next_y);
-    }
   }
 
   int winding_mask = fill_type == Path::PathFillType::kEvenOdd ? 1 : -1;
@@ -573,15 +563,9 @@ static void SortEdges(std::vector<std::unique_ptr<SWEdge>>& edges) {
   }
 }
 
-static void LinkEdges(std::vector<std::unique_ptr<SWEdge>>& edges, SWEdge& head,
-                      SWEdge& tail) {
-  // Re-link the whole list: band edges are cloned with their original
-  // prev/next pointers, so without this the walk would wander into another
-  // band's edge objects.
-  for (size_t i = 1; i < edges.size(); i++) {
-    edges[i - 1]->next = edges[i].get();
-    edges[i]->prev = edges[i - 1].get();
-  }
+static void ProcessEdges(std::vector<std::unique_ptr<SWEdge>>& edges,
+                         SWEdge& head, SWEdge& tail) {
+  SortEdges(edges);
   SWEdge* first = edges[0].get();
   SWEdge* last = edges.back().get();
 
@@ -604,21 +588,10 @@ static void LinkEdges(std::vector<std::unique_ptr<SWEdge>>& edges, SWEdge& head,
   last->next = &tail;
 }
 
-static void ProcessEdges(std::vector<std::unique_ptr<SWEdge>>& edges,
-                         SWEdge& head, SWEdge& tail) {
-  SortEdges(edges);
-  LinkEdges(edges, head, tail);
-}
-
 void SWRaster::RastePath(Path const& path, Matrix const& transform,
                          const Rect& clip_bounds) {
   SKITY_TRACE_EVENT(SWRaster_RastePath);
-  PrepareEdges(path, transform, clip_bounds);
-  FinishSpans();
-}
 
-void SWRaster::PrepareEdges(Path const& path, Matrix const& transform,
-                            const Rect& clip_bounds) {
   Paint paint;
   Stroke stroke(paint);
   Path quad;
@@ -635,175 +608,40 @@ void SWRaster::PrepareEdges(Path const& path, Matrix const& transform,
   scan_bounds = Rect::MakeLTRB(
       std::floor(scan_bounds.Left()), std::floor(scan_bounds.Top()),
       std::ceil(scan_bounds.Right()), std::ceil(scan_bounds.Bottom()));
-  scan_bounds_ = scan_bounds;
-  fill_type_ = path.GetFillType();
-
   if (scan_bounds.IsEmpty()) {
-    edges_.clear();
     return;
   }
 
   SWEdgeBuilder builder;
   int count = builder.BuildEdges(transformed_path, scan_bounds);
-  edges_ = std::move(builder.GetEdges());
+  auto& edges = builder.GetEdges();
   if (count == 0) {
-    edges_.clear();
-    return;
-  }
-  SortEdges(edges_);
-
-  scan_start_y_ = bounds_.Top();
-  scan_stop_y_ = scan_bounds.Bottom();
-  left_bound_ = static_cast<uint32_t>(scan_bounds.Left()) << 16;
-  right_bound_ = static_cast<uint32_t>(scan_bounds.Right()) << 16;
-}
-
-void SWRaster::FinishSpans() {
-  if (edges_.empty()) {
     return;
   }
   SWEdge head;
   SWEdge tail;
-  ProcessEdges(edges_, head, tail);
+  ProcessEdges(edges, head, tail);
 
-  // It makes more sense to start scanning from scan_bounds.Top(), but
-  // currently WalkEdges does not support it. If we start from
-  // scan_bounds.Top(), the order of edges needs to be rearranged, and the
-  // logic of updating quad also needs to be modified.
-  CoverageRowBuffer coverage_buffer(static_cast<int>(scan_bounds_.Left()),
-                                    static_cast<int>(scan_bounds_.Width()),
-                                    static_cast<int>(scan_bounds_.Top()));
-  WalkEdges(&head, &tail, fill_type_, &coverage_buffer, scan_start_y_,
-            scan_stop_y_, left_bound_, right_bound_);
+  int start_y;
+  int stop_y;
+  SWFixed left_bound;
+  SWFixed right_bound;
+  CoverageRowBuffer coverage_buffer(static_cast<int>(scan_bounds.Left()),
+                                    static_cast<int>(scan_bounds.Width()),
+                                    static_cast<int>(scan_bounds.Top()));
+
+  // It makes more sense to start scanning from scan_bounds.Top(), but currently
+  // WalkEdges does not support it. If we start from scan_bounds.Top(), the
+  // order of edges needs to be rearranged, and the logic of updating quad
+  // also needs to be modified.
+  start_y = bounds_.Top();
+  stop_y = scan_bounds.Bottom();
+  left_bound = static_cast<uint32_t>(scan_bounds.Left()) << 16;
+  right_bound = static_cast<uint32_t>(scan_bounds.Right()) << 16;
+
+  WalkEdges(&head, &tail, path.GetFillType(), &coverage_buffer, start_y, stop_y,
+            left_bound, right_bound);
   spans_ = coverage_buffer.TakeSpans();
-}
-
-namespace {
-
-// A band never holds fewer than this many scan rows: below that the fixed
-// per-band cost (dispatch, edge chop, buffer setup) outweighs the parallel
-// slice (same order as blend2d's 8-64 adaptive band height).
-constexpr int kMinBandRows = 64;
-
-}  // namespace
-
-uint32_t SWRaster::PartitionBands(uint32_t band_count) {
-  band_spans_.clear();
-  band_tops_.clear();
-  band_edges_.clear();
-  if (edges_.empty() || band_count <= 1) {
-    return 0;
-  }
-
-  // Quad edges are path-dependent: each segment's endpoint gets pulled to
-  // the scan position (KeepContinuous), so a band worker cannot replay the
-  // serial segment state at a boundary and the band render would differ.
-  // Until the segment protocol is made replayable (follow-up slice), any
-  // draw containing quad edges stays serial.
-  for (auto& edge : edges_) {
-    if (edge->curve_count > 0) {
-      return 0;
-    }
-  }
-
-  int height = scan_stop_y_ - scan_start_y_;
-  if (height <= 0) {
-    return 0;
-  }
-  uint32_t n = static_cast<uint32_t>(height) / kMinBandRows + 1;
-  n = std::min(band_count, n);
-  if (n <= 1) {
-    return 0;
-  }
-
-  // Integer band boundaries: the sub-scanline (1/4 px) chain restarts at
-  // every integer row, so a boundary is a natural restart point and the
-  // per-band walk reproduces the serial walk's per-row decisions.
-  int step = (height + static_cast<int>(n) - 1) / static_cast<int>(n);
-  band_tops_.reserve(n);
-  for (uint32_t i = 0; i < n; i++) {
-    band_tops_.push_back(scan_start_y_ + static_cast<int>(i) * step);
-  }
-  band_spans_.resize(n);
-  band_edges_.resize(n);
-
-  // Partition the sorted edge table. A band covers rows
-  // [band_tops[b], band_tops[b+1]); an edge belongs to every band its
-  // [upper_y, lower_y) interval intersects. The first band receives the
-  // edge as is (band 0 starts at scan_start_y_ with the serial start
-  // semantics); later bands get a clone cut at their top. Band b's list
-  // is the upper_y-sorted prefix rule broken only by the chopped copies,
-  // so each band list is re-sorted by SortEdges before linking.
-  for (auto& edge : edges_) {
-    SWFixed upper = edge->upper_y;
-    // A quad edge's lower_y is the CURRENT segment's lower (it advances with
-    // UpdateQuad during scanning); its total extent ends at q_last_y.
-    SWFixed lower = edge->curve_count > 0
-                        ? static_cast<const SWQuadEdge*>(edge.get())->q_last_y
-                        : edge->lower_y;
-    // Last band whose top is <= upper (upper >= scan bounds top >= first
-    // top; clamp for safety), and last band whose top is < lower.
-    uint32_t fi = 0;
-    uint32_t li = 0;
-    for (uint32_t b = 0; b < n; b++) {
-      SWFixed top = static_cast<SWFixed>(band_tops_[b] << 16);
-      if (top <= upper) {
-        fi = b;
-      }
-      if (top < lower) {
-        li = b;
-      }
-    }
-    SWEdge* raw = edge.get();
-    band_edges_[fi].push_back(std::move(edge));
-    for (uint32_t b = fi + 1; b <= li; b++) {
-      band_edges_[b].push_back(
-          CloneEdgeChoppedTo(raw, static_cast<SWFixed>(band_tops_[b] << 16)));
-    }
-  }
-  edges_.clear();
-
-  // Order each band list the way the serial scan's list would look at the
-  // band top: carry-over edges first (they are active at the top row),
-  // keyed on (effective upper = max(upper_y, band top), x at that row, dx).
-  // The x key recomputes the same absolute interpolation WalkEdges' GoY
-  // uses, so the ordering matches the serial active-list order at this row.
-  for (uint32_t b = 0; b < n; b++) {
-    SWFixed top = static_cast<SWFixed>(band_tops_[b] << 16);
-    std::sort(band_edges_[b].begin(), band_edges_[b].end(),
-              [top](const std::unique_ptr<SWEdge>& a,
-                    const std::unique_ptr<SWEdge>& c) {
-                auto key = [top](const SWEdge* e) {
-                  SWFixed eff_upper = std::max(e->upper_y, top);
-                  SWFixed eff_x =
-                      e->upper_x + SWFixedMul(e->dx, eff_upper - e->upper_y);
-                  return std::tuple<SWFixed, SWFixed, SWFixed>(eff_upper, eff_x,
-                                                               e->dx);
-                };
-                return key(a.get()) < key(c.get());
-              });
-  }
-  return n;
-}
-
-void SWRaster::ScanBand(uint32_t index) {
-  auto& band = band_edges_[index];
-  if (band.empty()) {
-    band_spans_[index] = {};
-    return;
-  }
-  SWEdge head;
-  SWEdge tail;
-  LinkEdges(band, head, tail);
-
-  int stop_y =
-      (index + 1 < band_tops_.size()) ? band_tops_[index + 1] : scan_stop_y_;
-  CoverageRowBuffer coverage_buffer(static_cast<int>(scan_bounds_.Left()),
-                                    static_cast<int>(scan_bounds_.Width()),
-                                    band_tops_[index]);
-  WalkEdges(&head, &tail, fill_type_, &coverage_buffer, band_tops_[index],
-            stop_y, left_bound_, right_bound_);
-  band_spans_[index] = coverage_buffer.TakeSpans();
 }
 
 }  // namespace skity

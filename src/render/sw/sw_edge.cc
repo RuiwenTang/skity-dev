@@ -338,28 +338,4 @@ void SWEdgeBuilder::AddQuad(const Point pts[], const Rect& scan_bounds) {
   }
 }
 
-std::unique_ptr<SWEdge> CloneEdgeChoppedTo(const SWEdge* src, SWFixed y) {
-  if (src->curve_count > 0) {
-    auto edge =
-        std::make_unique<SWQuadEdge>(*static_cast<const SWQuadEdge*>(src));
-    // Step the forward-difference segments over exactly like the serial scan
-    // does before entering row y (WalkEdges advances while lower_y <= y).
-    // The segment state after k steps is a pure function of the quad
-    // parameters (the scan loop keeps segment endpoints on the theory
-    // sequence), so the replay lands on the serial state bit-exactly.
-    while (edge->lower_y <= y) {
-      if (!edge->UpdateQuad()) {
-        break;
-      }
-    }
-    // Keep the original (upper_x, upper_y) untouched: WalkEdges' absolute
-    // GoY recomputes x from them, identical to the serial scan at this row.
-    return edge;
-  }
-
-  // Lines need no state fixup at all - the absolute GoY interpolation is
-  // already a pure function of the build-time state and the target row.
-  return std::make_unique<SWEdge>(*src);
-}
-
 }  // namespace skity

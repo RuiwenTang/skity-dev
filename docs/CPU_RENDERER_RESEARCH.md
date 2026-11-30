@@ -1068,6 +1068,33 @@ Skia 的 blitter banding 是把 chop 放在边构建期、扫描协议本身无�
 后续候选优先级调整:mipmap(完全正交)> DisplayList 重入(同样
 绕不开 quad band 光栅化)。
 
+### M4 架构反转(2026-11-30,blend-band 并行取代扫描-band 并行)
+
+用户提出反转切分点(WalkEdges 不并行,多线程只作用在合成阶段),
+实测数据完全支撑:**纯扫描仅 ~1ns/px**(RastePath-only 基准 413μs/40
+万 px,CoverageRowBuffer 的 O(1) run 直发),而扫描+blend 的 82ns/px
+主体是 **blend 的内存写带宽**(每次 DrawPath 重写 ~6MB 位图,122ms
+→ ~48GB/s ≈ 内存带宽墙)——第一切片的 7× 本来就来自 blend 写并行,
+扫描并行化是白白承担了 quad 协议风险。新架构:
+- `RastePath` 恢复串行原样(整个边分发器删除:PartitionBands/
+  ScanBand/CloneEdgeChoppedTo/相交重放);**保留**两个通用正确性
+  修复(GoY(dst) 的 dst_y 插值、GoY(dst,shift) 绝对式);
+- `RasterAndBlend`:串行扫描 → 门卫 → **spans 按像素量(Σlen)贪心
+  均衡切分**(span 是行内不重叠的原子区间,任意切分点安全;同行
+  不同 span 允许不同 job——x 不相交)→ 每 job `BlendBandSpans`
+  (ClipSpans + solid 快路径/brush);
+- 位一致**必然**(同一 spans、同一参数、不同像素)——quad 协议
+  问题彻底消失,曲线场景同样并行。
+**性能(16 线程 arm64,手测口径)**:直线 128²/256²/512²/1024²/
+1920² = 2.8×/4.7×/6.4×/7.9×/**8.8×**(全面优于扫描-band 的
+1.29×/2.16×/4.08×/6.77×/7.08×——blend 切分比 band 扫描切分更均衡);
+**曲线(大圆,此前 1× 不并行)256²→1920² = 6.1×~9.1×**。
+验证:位一致矩阵(直线+曲线+quad fuzz)0 容差;unit 1295/1295;
+golden 两态各 115/115;golden-text 2/2;TSAN 零竞争。
+**教训**:并行化之前先测各阶段耗时占比——瓶颈在哪(此处是内存
+带宽)决定切分点应该在哪;把并行做在非瓶颈阶段(AEL 扫描)是
+纯风险无收益,还引出了 quad 协议的深水区。
+
 **性能(arm64 16 线程,AA solid 大三角,手测 wall)**:128² 1.29×、
 256² 2.16×、512² 4.08×、1024² 6.77×、1920² **7.08×**(112ms→
 15.9ms);64² 不并行(n=1,kMinBandRows=64)——**盈亏平衡 < 128²**,

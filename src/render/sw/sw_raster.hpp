@@ -29,50 +29,14 @@ class SWRaster {
   void RastePath(Path const& path, Matrix const& transform,
                  const Rect& clip_bounds = kCullRect);
 
-  // Split interface for band parallelism. PrepareEdges builds and sorts the
-  // edge table once (the transform/flatten/build front half of RastePath);
-  // FinishSpans scans it as a single band, bit-identical to the serial
-  // RastePath; PartitionBands + ScanBand scan it as N disjoint integer
-  // y-bands instead. Bands own disjoint device rows, so their spans and the
-  // blending consuming them need no synchronization. Edges crossing a band
-  // boundary are cloned and cut at the boundary (lines resume at the exact
-  // linear interpolation, quads replay their forward-difference segments),
-  // so every band owns a fully independent edge list.
-  void PrepareEdges(Path const& path, Matrix const& transform,
-                    const Rect& clip_bounds = kCullRect);
-  void FinishSpans();
-  // Splits the prepared edge table into at most band_count disjoint y-bands
-  // (a band never holds fewer than kMinBandRows scan rows) and returns the
-  // actual band count; 0 means "not worth splitting", the caller should use
-  // FinishSpans. Drains the prepared edge table.
-  uint32_t PartitionBands(uint32_t band_count);
-  void ScanBand(uint32_t index);
-  uint32_t BandCount() const { return band_spans_.size(); }
-  std::vector<Span> const& BandSpans(uint32_t index) const {
-    return band_spans_[index];
-  }
-
   std::vector<Span> const& CurrentSpans() const { return spans_; }
 
   Rect GetBounds() const { return bounds_; }
-
-  Path::PathFillType GetFillType() const { return fill_type_; }
 
  private:
   bool even_odd_;
   std::vector<Span> spans_;
   Rect bounds_;
-  // Prepared-edge state (PrepareEdges / PartitionBands / ScanBand).
-  Path::PathFillType fill_type_ = Path::PathFillType::kWinding;
-  Rect scan_bounds_;
-  int scan_start_y_ = 0;
-  int scan_stop_y_ = 0;
-  SWFixed left_bound_ = 0;
-  SWFixed right_bound_ = 0;
-  std::vector<std::unique_ptr<SWEdge>> edges_;
-  std::vector<int> band_tops_;
-  std::vector<std::vector<std::unique_ptr<SWEdge>>> band_edges_;
-  std::vector<std::vector<Span>> band_spans_;
 };
 }  // namespace skity
 

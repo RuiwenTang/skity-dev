@@ -264,8 +264,7 @@ void SWCanvas::DoBrush(const SWRaster& raster, const Paint& paint,
 #endif
 
   auto descriptor = MakeBrushDescriptor(paint, stroke, raster.GetBounds());
-  auto brush =
-      CreateBrushFromDescriptor(descriptor, *spans, raster.GetBounds());
+  auto brush = CreateBrushFromDescriptor(descriptor, *spans);
   brush->Brush();
 }
 
@@ -273,10 +272,12 @@ void SWCanvas::RasterAndBlend(Path const& path, Matrix const& transform,
                               Rect const& clip_bounds, Paint const& paint,
                               bool stroke) {
   SWRaster raster;
-  raster.PrepareEdges(path, transform, clip_bounds);
+  raster.RastePath(path, transform, clip_bounds);
+  auto& spans = raster.CurrentSpans();
 
   uint32_t workers = context_->ThreadCount();
-  bool worth_parallel = context_->ParallelEnabled() && workers > 1;
+  bool worth_parallel =
+      context_->ParallelEnabled() && workers > 1 && !spans.empty();
   if (worth_parallel) {
     // Admission gate: the bounds-clip intersection is the conservative
     // upper bound of this draw's covered area. Only draws whose serial
@@ -294,33 +295,52 @@ void SWCanvas::RasterAndBlend(Path const& path, Matrix const& transform,
   }
 
   if (worth_parallel) {
-    uint32_t bands = raster.PartitionBands(workers);
-    if (bands > 1) {
-      auto descriptor = MakeBrushDescriptor(paint, stroke, raster.GetBounds());
-      SWThreadPool::Get()->RunJobs(
-          bands, workers,
-          [this, &raster, &descriptor, &paint, stroke](uint32_t index) {
-            raster.ScanBand(index);
-            BlendBandSpans(raster.BandSpans(index), descriptor, paint, stroke,
-                           raster.GetBounds());
-          });
-      return;
+    // Blend-band parallelism: the scan runs serially (it is ~1 ns/px; the
+    // cost of a draw lives in the blending writes, which sit at the memory
+    // bandwidth wall), then the row-sorted span list is split into
+    // pixel-balanced jobs. A span is an atomic row interval, so any split
+    // point is safe: jobs never write the same pixel.
+    uint32_t jobs = std::min<uint32_t>(workers, spans.size());
+    int64_t total_px = 0;
+    for (const Span& span : spans) {
+      total_px += span.len;
     }
+    // Cumulative-pixel targets; short tails collapse into empty jobs which
+    // BlendSpans handles.
+    int64_t target = std::max<int64_t>(total_px / jobs, 1);
+    std::vector<size_t> bounds(jobs + 1, spans.size());
+    bounds[0] = 0;
+    uint32_t next = 1;
+    int64_t acc = 0;
+    for (size_t i = 0; i < spans.size() && next < jobs; i++) {
+      acc += spans[i].len;
+      if (acc >= static_cast<int64_t>(next) * target) {
+        bounds[next++] = i + 1;
+      }
+    }
+
+    auto descriptor = MakeBrushDescriptor(paint, stroke, raster.GetBounds());
+    SWThreadPool::Get()->RunJobs(
+        jobs, workers,
+        [this, &spans, &bounds, &descriptor, &paint, stroke](uint32_t index) {
+          std::vector<Span> job_spans(spans.begin() + bounds[index],
+                                      spans.begin() + bounds[index + 1]);
+          BlendBandSpans(job_spans, descriptor, paint, stroke);
+        });
+    return;
   }
 
-  raster.FinishSpans();
   DoBrush(raster, paint, stroke);
 }
 
 void SWCanvas::BlendBandSpans(std::vector<Span> const& raw_spans,
                               const BrushDescriptor& descriptor,
-                              Paint const& paint, bool stroke,
-                              Rect const& bounds) {
+                              Paint const& paint, bool stroke) {
   std::vector<Span> clipped;
   std::vector<Span> const* spans = nullptr;
   if (const auto& clip = state_stack_.back().clip) {
-    // Per-row composition over the const run-encoded clip: bands touch
-    // disjoint rows, so this is lock-free.
+    // Per-row composition over the const run-encoded clip: jobs touch
+    // disjoint spans, so this is lock-free.
     clipped = ClipSpans(*clip, raw_spans);
     if (clipped.empty()) {
       return;
@@ -336,7 +356,7 @@ void SWCanvas::BlendBandSpans(std::vector<Span> const& raw_spans,
   }
 #endif
 
-  auto brush = CreateBrushFromDescriptor(descriptor, *spans, bounds);
+  auto brush = CreateBrushFromDescriptor(descriptor, *spans);
   brush->Brush();
 }
 
@@ -973,8 +993,7 @@ SWCanvas::BrushDescriptor SWCanvas::MakeBrushDescriptor(Paint const& paint,
 }
 
 std::unique_ptr<SWSpanBrush> SWCanvas::CreateBrushFromDescriptor(
-    const BrushDescriptor& descriptor, std::vector<Span> const& spans,
-    Rect const& bounds) {
+    const BrushDescriptor& descriptor, std::vector<Span> const& spans) {
   ColorFilter* color_filter = descriptor.color_filter.get();
   if (descriptor.is_gradient) {
     if (descriptor.gradient_fallback) {

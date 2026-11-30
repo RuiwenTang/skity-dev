@@ -573,12 +573,16 @@ void MakeSweepTriangle(skity::Path* path, float side) {
 // One antialiased solid triangle covering ~ the full side x side surface:
 // long straight edges crossing every band boundary, no shader (the solid
 // kernel consumes spans per row), the canonical admission shape.
-void RunBandSweep(benchmark::State& state, bool parallel) {
+void RunBandSweep(benchmark::State& state, bool parallel, bool curves) {
   const int side = static_cast<int>(state.range(0));
   skity::Bitmap bitmap(side, side, skity::AlphaType::kPremul_AlphaType);
   auto canvas = skity::Canvas::MakeSoftwareCanvas(&bitmap);
   skity::Path path;
-  MakeSweepTriangle(&path, static_cast<float>(side));
+  if (curves) {
+    path.AddCircle(side * 0.5f, side * 0.5f, side * 0.48f);
+  } else {
+    MakeSweepTriangle(&path, static_cast<float>(side));
+  }
   skity::Paint paint;
   paint.SetAntiAlias(true);
   paint.SetColor(skity::ColorSetARGB(220, 200, 40, 90));
@@ -597,11 +601,19 @@ void RunBandSweep(benchmark::State& state, bool parallel) {
 }
 
 void BM_SWBandSweepSerial(benchmark::State& state) {
-  RunBandSweep(state, false);
+  RunBandSweep(state, false, false);
 }
 
 void BM_SWBandSweepParallel(benchmark::State& state) {
-  RunBandSweep(state, true);
+  RunBandSweep(state, true, false);
+}
+
+void BM_SWBandSweepCurveSerial(benchmark::State& state) {
+  RunBandSweep(state, false, true);
+}
+
+void BM_SWBandSweepCurveParallel(benchmark::State& state) {
+  RunBandSweep(state, true, true);
 }
 
 }  // namespace
@@ -618,6 +630,18 @@ BENCHMARK(BM_SWBandSweepParallel)
     ->Unit(benchmark::kMicrosecond)
     ->Arg(64)
     ->Arg(128)
+    ->Arg(256)
+    ->Arg(512)
+    ->Arg(1024)
+    ->Arg(1920);
+BENCHMARK(BM_SWBandSweepCurveSerial)
+    ->Unit(benchmark::kMicrosecond)
+    ->Arg(256)
+    ->Arg(512)
+    ->Arg(1024)
+    ->Arg(1920);
+BENCHMARK(BM_SWBandSweepCurveParallel)
+    ->Unit(benchmark::kMicrosecond)
     ->Arg(256)
     ->Arg(512)
     ->Arg(1024)
