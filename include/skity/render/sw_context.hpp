@@ -126,7 +126,7 @@ class SKITY_API SWContext {
   SWContext();
 
   std::atomic<bool> accel_enabled_{true};
-  std::atomic<bool> parallel_enabled_{false};
+  std::atomic<bool> parallel_enabled_{true};
   std::atomic<uint32_t> thread_count_{0};
   std::atomic<uint32_t> min_parallel_draw_area_{0};
 };

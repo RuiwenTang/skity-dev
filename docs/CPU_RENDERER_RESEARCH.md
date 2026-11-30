@@ -1005,8 +1005,10 @@ MinParallelDrawArea`;band 数 = min(ThreadCount, 高度/64+1))/
 `BrushDescriptor`(paint 解析与 brush 构造两段化,worker 各自实例化
 brush,gradient LUT 每 worker 首次 Brush 时 thread_local Acquire——
 契约天然满足)/ 校准基准 `BM_SWBandSweep`(64²→1920²,两臂 + painted
-自检)。**`ParallelEnabled` 默认 false**(全部既有行为零变化;全量验证
-后单独 commit 切 true)。
+自检)。**`ParallelEnabled` 默认 false 交付、全量验证(位一致矩阵 +
+golden 双跑零差异 + TSAN)通过后同日切换默认 true**(golden 复跑
+115/115 维持);含 quad 边的 draw 与面积低于阈值的 draw 恒走串行
+(行为零变化)。
 
 **位一致的五个连环坑(全部实测定位,高价值)**:
 1. **quad 的 `lower_y` 是当前段的终点**(随 UpdateQuad 推进),不是
