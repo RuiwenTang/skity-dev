@@ -99,6 +99,13 @@ TEST(SWContext, SingletonIdentityAndDefaults) {
   context->SetThreadCount(0);
   EXPECT_GE(context->ThreadCount(), 1u);
 
+  // The single-draw parallelism area threshold round-trips; 0 restores the
+  // default (not "let everything through").
+  context->SetMinParallelDrawArea(65536);
+  EXPECT_EQ(65536u, context->MinParallelDrawArea());
+  context->SetMinParallelDrawArea(0);
+  EXPECT_EQ(4096u, context->MinParallelDrawArea());
+
   // The accel switch round-trips through the context.
   const bool saved_accel = context->AccelEnabled();
   context->SetAccelEnabled(!saved_accel);

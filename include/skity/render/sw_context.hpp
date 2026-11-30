@@ -99,12 +99,36 @@ class SKITY_API SWContext {
    */
   void SetThreadCount(uint32_t count);
 
+  /**
+   * @brief Minimum draw size (in pixels of the bounds-clip intersection)
+   * for single-draw band parallelism to be considered.
+   *
+   * Draws below this area run on the calling thread unconditionally: the
+   * fixed cost of dispatching workers exceeds any gain on small draws.
+   * The default (4096 = 64x64) will be re-derived from the serial-vs-
+   * band benchmark sweep once the M4 executor lands; per-deployment
+   * workloads (large-path heavy vs small-draw heavy) may want their own
+   * value. Consumed by the M4 band-parallel executor; no code reads it
+   * yet.
+   *
+   * @return the area threshold in pixels.
+   */
+  uint32_t MinParallelDrawArea() const;
+
+  /**
+   * @brief Sets the single-draw parallelism area threshold.
+   *
+   * @param area area threshold in pixels; 0 restores the default (4096).
+   */
+  void SetMinParallelDrawArea(uint32_t area);
+
  private:
   SWContext();
 
   std::atomic<bool> accel_enabled_{true};
   std::atomic<bool> parallel_enabled_{false};
   std::atomic<uint32_t> thread_count_{0};
+  std::atomic<uint32_t> min_parallel_draw_area_{0};
 };
 
 }  // namespace skity

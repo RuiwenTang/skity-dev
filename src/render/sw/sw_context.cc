@@ -47,4 +47,19 @@ void SWContext::SetThreadCount(uint32_t count) {
   thread_count_.store(count, std::memory_order_relaxed);
 }
 
+uint32_t SWContext::MinParallelDrawArea() const {
+  uint32_t area = min_parallel_draw_area_.load(std::memory_order_relaxed);
+  if (area == 0) {
+    // Default: 64x64. Derived from the fixed dispatch cost vs a ~2-4 ns/px
+    // fill estimate; to be re-derived from the serial-vs-band benchmark
+    // sweep once the M4 executor lands.
+    area = 4096;
+  }
+  return area;
+}
+
+void SWContext::SetMinParallelDrawArea(uint32_t area) {
+  min_parallel_draw_area_.store(area, std::memory_order_relaxed);
+}
+
 }  // namespace skity

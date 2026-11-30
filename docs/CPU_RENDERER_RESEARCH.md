@@ -979,14 +979,19 @@ band 过滤/调度/interleave),立即模式每 draw 即执行、无全局视野,
   并行必亏;盈亏平衡 = 串行 50-100μs ≈ **2-5 万 px 实覆盖(~150²-220²
   实心块)**;1080p 全屏 solid ≈3ms → 8 线程 ~400μs,阈值无感。中间
   地带窄,粗阈值即可正确决策,不需要精细模型;
-- **两级门**:第一门 `bounds ∩ clip` 面积 < ~4096px(64×64)无条件
-  串行(挡掉 99% 小 draw;glyph run 走 atlas 不进此路);第二门过门后
-  估算串行耗时超阈值才并行,**band 数随面积自适应**(blend2d band 高度
-  8-64 可变同逻辑,cell 缓冲 ≤256KB 约束单 band 内存),边多的大 path
-  光栅化项重、同样过门;
+- **两级门**:第一门 `bounds ∩ clip` 面积低于阈值(默认 4096px=64²,
+  **经 `SWContext::MinParallelDrawArea()` 配置,不写死**——2026-11-30
+  定:阈值本就要按部署目标(x86 KVM vs arm)与负载特征校准,且校准
+  基准的交叉点各机不同)无条件串行(挡掉 99% 小 draw;glyph run 走
+  atlas 不进此路);第二门过门后估算串行耗时超阈值才并行(内部参数,
+  不暴露——两个阈值可配出矛盾组合,调用方可感知的只有「多大的图算
+  大图」),**band 数随面积自适应**(blend2d band 高度 8-64 可变同
+  逻辑,cell 缓冲 ≤256KB 约束单 band 内存),边多的大 path 光栅化项
+  重、同样过门;
 - 校准:`sw_benchmarks.cc` 加「同一 draw 串行 vs band 并行」面积扫描
   (32² → 1080p 对数),交叉点读出 + 2-3 倍安全余量定阈值(宁可漏并行
-  不可错并行——错并行在小 draw 密集场景是净亏损)。
+  不可错并行——错并行在小 draw 密集场景是净亏损),校准结论更新
+  MinParallelDrawArea 的默认值。
 
 **配置载体定稿(2026-11-26,并行化前置)**:SWCanvas 目前零配置入口
 (`MakeSoftwareCanvas(Bitmap*)`),accel 开关是进程级原子变量——引入
@@ -1020,7 +1025,9 @@ band 过滤/调度/interleave),立即模式每 draw 即执行、无全局视野,
 (`Create` 会被误认成返回默认实例)。**最终落地:`SWContext` 进程级
 单例,唯一入口 `Get()`,配置走运行期原子 setter**
 (`AccelEnabled/SetAccelEnabled`、`ParallelEnabled/SetParallelEnabled`、
-`ThreadCount/SetThreadCount`,0=auto→hardware_concurrency),公共头
+`ThreadCount/SetThreadCount`,0=auto→hardware_concurrency;2026-11-30
+补 `MinParallelDrawArea/SetMinParallelDrawArea`,0=恢复默认 4096——
+路径 B 第一门面积阈值不写死,按部署校准),公共头
 `include/skity/render/sw_context.hpp`。要点:
 - `sw_accel::SetEnabled/IsEnabled` 变为单例的薄委托(独立全局原子
   删除),现有消费者(example 按键、单测 RAII、bench AccelToggle)
