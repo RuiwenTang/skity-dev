@@ -9,6 +9,7 @@
 #include <stdint.h>
 
 #include <cmath>
+#include <limits>
 #include <skity/effect/shader.hpp>
 #include <skity/graphic/bitmap.hpp>
 #include <skity/graphic/paint.hpp>
@@ -218,12 +219,86 @@ constexpr float kTestNearlyZero = 1.0f / (1 << 12);
 // the brush coverage fold). Produces the same memory word (0xAABBGGRR)
 // FillGradientSpans stores for kSrc.
 struct TestGradient {
-  int type = 0;  // 0 linear, 1 radial
+  // 0 linear, 1 radial, 2 sweep, 3 conical general, 4 conical radial
+  // degenerate, 5 conical strip degenerate (the GradientParams values).
+  int type = 0;
   float m[6] = {};
   skity::TileMode tile = skity::TileMode::kClamp;
   std::vector<float> offsets;  // empty = uniform stops
   std::vector<skity::Color4f> colors;
+
+  // Sweep (type 2): the MakeSweepFull arc bias/scale pair.
+  float sweep_bias = 0.f;
+  float sweep_scale = 0.f;
+  // Conical (types 3-5): the case map and scalars the kernel consumes,
+  // classified like ConicalGradientColorBrush::OnPreBrush.
+  float n[6] = {};
+  float conical_f = 0.f;
+  float conical_r1sq = 0.f;
+  int conical_r1_kind = 0;
+  int conical_swap01 = 0;
+  float conical_scale = 0.f;
+  float conical_sign = 0.f;
+  float conical_bias = 0.f;
+  float conical_c0x = 0.f;
+  float conical_c0y = 0.f;
+  float conical_r2 = 0.f;
 };
+
+// Scalar t of the legacy chain at one pixel center; NaN marks a pre-LerpColor
+// transparent lane (conical discriminant / xt < 0).
+float TestGradientT(const TestGradient& g, float fx, float fy) {
+  const float u = fx * g.m[0] + fy * g.m[1] + g.m[2];
+  if (g.type == 0) {
+    return u;
+  }
+  const float v = fx * g.m[3] + fy * g.m[4] + g.m[5];
+  if (g.type == 1) {
+    return std::sqrt(u * u + v * v);
+  }
+  if (g.type == 2) {
+    constexpr float k1Over2Pi = 0.1591549430918f;
+    return (std::atan2(-v, -u) * k1Over2Pi + 0.5f + g.sweep_bias) *
+           g.sweep_scale;
+  }
+  const float u2 = u * g.n[0] + v * g.n[1] + g.n[2];
+  const float v2 = u * g.n[3] + v * g.n[4] + g.n[5];
+  if (g.type == 4) {
+    const float px = (u - g.conical_c0x) * g.conical_scale;
+    const float py = (v - g.conical_c0y) * g.conical_scale;
+    return std::sqrt(px * px + py * py) * g.conical_sign - g.conical_bias;
+  }
+  if (g.type == 5) {
+    const float disc = g.conical_r2 - v2 * v2;
+    if (disc < 0.0f) {
+      return std::numeric_limits<float>::quiet_NaN();
+    }
+    return u2 + std::sqrt(disc);
+  }
+  // General two-point conical, the scalar branch order.
+  float xt = -1.f;
+  if (g.conical_r1_kind == 0) {
+    xt = (u2 * u2 + v2 * v2) / 2;
+  } else {
+    const float m = g.conical_r1sq - 1.f;
+    const float delta = m * v2 * v2 + g.conical_r1sq * u2 * u2;
+    if (g.conical_r1_kind == 1) {
+      xt = (std::sqrt(delta) - u2) / m;
+    } else if (delta > 0) {
+      const float xt1 = (std::sqrt(delta) - u2) / m;
+      const float xt2 = (-std::sqrt(delta) - u2) / m;
+      xt = 1.f - g.conical_f < 0 ? std::min(xt1, xt2) : std::max(xt1, xt2);
+    }
+    if (xt < 0) {
+      return std::numeric_limits<float>::quiet_NaN();
+    }
+  }
+  float t = g.conical_f + (1.f - g.conical_f) * xt;
+  if (g.conical_swap01 != 0) {
+    t = 1.0f - t;
+  }
+  return t;
+}
 
 float RemapTileRef(float t, skity::TileMode mode) {
   if (mode == skity::TileMode::kClamp) {
@@ -278,13 +353,9 @@ skity::Color4f LerpColorRef(const TestGradient& g, float t) {
 
 uint32_t GradientWordRef(const TestGradient& g, int32_t x, int32_t y,
                          uint8_t cover) {
-  const float fx = x + 0.5f;
-  const float fy = y + 0.5f;
-  const float u = fx * g.m[0] + fy * g.m[1] + g.m[2];
-  float t = u;
-  if (g.type == 1) {
-    const float v = fx * g.m[3] + fy * g.m[4] + g.m[5];
-    t = std::sqrt(u * u + v * v);
+  const float t = TestGradientT(g, x + 0.5f, y + 0.5f);
+  if (std::isnan(t)) {
+    return 0;  // pre-LerpColor transparent lane
   }
   const skity::Color4f c = LerpColorRef(g, t);
   const float rgba[4] = {c.r, c.g, c.b, c.a};
@@ -336,6 +407,24 @@ skity::sw_accel::GradientParams ToParams(const TestGradient& g,
   p.m11 = g.m[4];
   p.m12 = g.m[5];
   p.tile_mode = static_cast<int32_t>(g.tile);
+  p.sweep_bias = g.sweep_bias;
+  p.sweep_scale = g.sweep_scale;
+  p.n00 = g.n[0];
+  p.n01 = g.n[1];
+  p.n02 = g.n[2];
+  p.n10 = g.n[3];
+  p.n11 = g.n[4];
+  p.n12 = g.n[5];
+  p.conical_f = g.conical_f;
+  p.conical_r1sq = g.conical_r1sq;
+  p.conical_r1_kind = g.conical_r1_kind;
+  p.conical_swap01 = g.conical_swap01;
+  p.conical_scale = g.conical_scale;
+  p.conical_sign = g.conical_sign;
+  p.conical_bias = g.conical_bias;
+  p.conical_c0x = g.conical_c0x;
+  p.conical_c0y = g.conical_c0y;
+  p.conical_r2 = g.conical_r2;
   p.use_offsets = has_off;
   p.first_offset = has_off ? g.offsets.front() : 0.f;
   p.color_count = count;
@@ -385,6 +474,188 @@ TestGradient RandomGradient(uint32_t& state) {
     g.colors.push_back(skity::Color4f{r, gg, b, a});
   }
   return g;
+}
+
+TestGradient RandomSweep(uint32_t& state) {
+  TestGradient g;
+  g.type = 2;
+  for (float& v : g.m) {
+    v = (static_cast<int32_t>(NextRandom(state) % 4001) - 2000) / 20000.f;
+  }
+  // Keep the mapped points near the sweep center so the row sweeps angles
+  // across quadrants.
+  g.m[NextRandom(state) % 2] +=
+      (static_cast<int32_t>(NextRandom(state) % 4001) + 1000) / 20000.f;
+  const skity::TileMode tiles[] = {
+      skity::TileMode::kClamp, skity::TileMode::kRepeat,
+      skity::TileMode::kMirror, skity::TileMode::kDecal};
+  g.tile = tiles[NextRandom(state) % 4];
+  g.sweep_bias =
+      (static_cast<int32_t>(NextRandom(state) % 2001) - 1000) / 1000.f;
+  g.sweep_scale = 0.5f + (NextRandom(state) % 150) / 100.f;
+  const int32_t count = 2 + static_cast<int32_t>(NextRandom(state) % 4);
+  const bool has_off = NextRandom(state) % 2 == 0;
+  if (has_off) {
+    float prev = static_cast<int32_t>(NextRandom(state) % 20) / 100.f;
+    for (int32_t i = 0; i < count; i++) {
+      const float next = prev + 0.08f + (NextRandom(state) % 10) / 100.f;
+      g.offsets.push_back(std::min(prev, 1.f));
+      prev = std::min(next, 1.f);
+    }
+  }
+  for (int32_t i = 0; i < count; i++) {
+    const float a = 0.2f + (NextRandom(state) % 81) / 100.f;
+    const float r = (NextRandom(state) % 256) / 255.f * a;
+    const float gg = (NextRandom(state) % 256) / 255.f * a;
+    const float b = (NextRandom(state) % 256) / 255.f * a;
+    g.colors.push_back(skity::Color4f{r, gg, b, a});
+  }
+  return g;
+}
+
+// Builds a conical TestGradient from two circles, classifying exactly like
+// ConicalGradientColorBrush::OnPreBrush. Returns false for the configurations
+// the accelerator declines (negative radii, fully degenerate center+radius).
+bool MakeConicalTest(float c0x, float c0y, float r0, float c1x, float c1y,
+                     float r1, const float m[6], skity::TileMode tile,
+                     TestGradient* out) {
+  if (r0 < 0.f || r1 < 0.f) {
+    return false;
+  }
+  const float dcx = c1x - c0x;
+  const float dcy = c1y - c0y;
+  const float delta_center = std::sqrt(dcx * dcx + dcy * dcy);
+  const float delta_radius = std::abs(r1 - r0);
+  out->type = 0;
+  for (int i = 0; i < 6; i++) {
+    out->m[i] = m[i];
+  }
+  out->tile = tile;
+  if (delta_center < kTestNearlyZero) {
+    if (delta_radius < kTestNearlyZero) {
+      return false;  // concentric equal radii: scalar paints transparent
+    }
+    out->type = 4;
+    out->conical_scale = 1.0 / delta_radius;
+    out->conical_sign = delta_radius < 0 ? -1.f : 1.f;
+    out->conical_bias = r0 / delta_radius;
+    out->conical_c0x = c0x;
+    out->conical_c0y = c0y;
+    return true;
+  }
+  if (delta_radius < kTestNearlyZero) {
+    out->type = 5;
+    const float length = delta_center;
+    const float scale = length > 0 ? 1.0f / length : 0;
+    const float ux = dcx * scale;
+    const float uy = dcy * scale;
+    const float sine = -uy;
+    const float cosine = ux;
+    skity::Matrix rotate;
+    rotate.SetScaleX(cosine);
+    rotate.SetSkewX(-sine);
+    rotate.SetSkewY(sine);
+    rotate.SetScaleY(cosine);
+    const skity::Matrix case_m = rotate * skity::Matrix::Scale(scale, scale) *
+                                 skity::Matrix::Translate(-c0x, -c0y);
+    out->n[0] = case_m.GetScaleX();
+    out->n[1] = case_m.GetSkewX();
+    out->n[2] = case_m.GetTranslateX();
+    out->n[3] = case_m.GetSkewY();
+    out->n[4] = case_m.GetScaleY();
+    out->n[5] = case_m.GetTranslateY();
+    const float r = r0 / delta_center;
+    out->conical_r2 = r * r;
+    return true;
+  }
+  bool swap01 = r1 < kTestNearlyZero;
+  if (swap01) {
+    std::swap(c0x, c1x);
+    std::swap(c0y, c1y);
+    std::swap(r0, r1);
+  }
+  const float f = r0 / (r0 - r1);
+  const float cfx = c0x * (1.f - f) + c1x * f;
+  const float cfy = c0y * (1.f - f) + c1y * f;
+  const float tail_x = c1x - cfx;
+  const float tail_y = c1y - cfy;
+  const float r1n = r1 / std::sqrt(tail_x * tail_x + tail_y * tail_y);
+  out->type = 3;
+  out->conical_f = f;
+  out->conical_r1sq = r1n * r1n;
+  out->conical_r1_kind =
+      std::abs(r1n - 1.f) < kTestNearlyZero ? 0 : (r1n > 1.f ? 1 : 2);
+  out->conical_swap01 = swap01 ? 1 : 0;
+  const float scale = 1.0f / std::sqrt(tail_x * tail_x + tail_y * tail_y);
+  const float ux = tail_x * scale;
+  const float uy = tail_y * scale;
+  const float sine = -uy;
+  const float cosine = ux;
+  skity::Matrix rotate;
+  rotate.SetScaleX(cosine);
+  rotate.SetSkewX(-sine);
+  rotate.SetSkewY(sine);
+  rotate.SetScaleY(cosine);
+  const skity::Matrix case_m = rotate * skity::Matrix::Scale(scale, scale) *
+                               skity::Matrix::Translate(-cfx, -cfy);
+  out->n[0] = case_m.GetScaleX();
+  out->n[1] = case_m.GetSkewX();
+  out->n[2] = case_m.GetTranslateX();
+  out->n[3] = case_m.GetSkewY();
+  out->n[4] = case_m.GetScaleY();
+  out->n[5] = case_m.GetTranslateY();
+  return true;
+}
+
+TestGradient RandomConical(uint32_t& state) {
+  const skity::TileMode tiles[] = {
+      skity::TileMode::kClamp, skity::TileMode::kRepeat,
+      skity::TileMode::kMirror, skity::TileMode::kDecal};
+  const skity::TileMode tile = tiles[NextRandom(state) % 4];
+  for (;;) {
+    float m[6];
+    for (float& v : m) {
+      v = (static_cast<int32_t>(NextRandom(state) % 4001) - 2000) / 20000.f;
+    }
+    m[NextRandom(state) % 2] +=
+        (static_cast<int32_t>(NextRandom(state) % 4001) + 1000) / 20000.f;
+    const float c0x =
+        (static_cast<int32_t>(NextRandom(state) % 2001) - 1000) / 1000.f;
+    const float c0y =
+        (static_cast<int32_t>(NextRandom(state) % 2001) - 1000) / 1000.f;
+    float r0 = 0.1f + (NextRandom(state) % 140) / 100.f;
+    const float c1x =
+        c0x + (static_cast<int32_t>(NextRandom(state) % 101) - 20) / 40.f;
+    const float c1y =
+        c0y + (static_cast<int32_t>(NextRandom(state) % 101) - 20) / 40.f;
+    float r1 = 0.1f + (NextRandom(state) % 140) / 100.f;
+    // Occasionally exercise the ends-swap branch (r1 collapsed to zero).
+    if (NextRandom(state) % 6 == 0) {
+      r1 = 0.f;
+    }
+    TestGradient g;
+    if (!MakeConicalTest(c0x, c0y, r0, c1x, c1y, r1, m, tile, &g)) {
+      continue;
+    }
+    const int32_t count = 2 + static_cast<int32_t>(NextRandom(state) % 4);
+    const bool has_off = NextRandom(state) % 2 == 0;
+    if (has_off) {
+      float prev = static_cast<int32_t>(NextRandom(state) % 20) / 100.f;
+      for (int32_t i = 0; i < count; i++) {
+        const float next = prev + 0.08f + (NextRandom(state) % 10) / 100.f;
+        g.offsets.push_back(std::min(prev, 1.f));
+        prev = std::min(next, 1.f);
+      }
+    }
+    for (int32_t i = 0; i < count; i++) {
+      const float a = 0.2f + (NextRandom(state) % 81) / 100.f;
+      const float r = (NextRandom(state) % 256) / 255.f * a;
+      const float gg = (NextRandom(state) % 256) / 255.f * a;
+      const float b = (NextRandom(state) % 256) / 255.f * a;
+      g.colors.push_back(skity::Color4f{r, gg, b, a});
+    }
+    return g;
+  }
 }
 
 }  // namespace
@@ -438,15 +709,8 @@ TEST(SWAccel, GradientFetchMatchesScalarReference) {
       if (g.tile == skity::TileMode::kRepeat) {
         const int32_t dx = static_cast<int32_t>(i % kW);
         const int32_t dy = static_cast<int32_t>(i / kW);
-        const float fx = dx + 0.5f;
-        const float fy = dy + 0.5f;
-        const float u = fx * g.m[0] + fy * g.m[1] + g.m[2];
-        float tv = u;
-        if (g.type == 1) {
-          const float v2 = fx * g.m[3] + fy * g.m[4] + g.m[5];
-          tv = std::sqrt(u * u + v2 * v2);
-        }
-        if (std::abs(tv - 1.f) <= 4.f / (1 << 12)) {
+        const float tv = TestGradientT(g, dx + 0.5f, dy + 0.5f);
+        if (!std::isnan(tv) && std::abs(tv - 1.f) <= 4.f / (1 << 12)) {
           continue;
         }
       }
@@ -464,6 +728,178 @@ TEST(SWAccel, GradientFetchMatchesScalarReference) {
   }
   // Sanity: the overwhelming majority is exact.
   EXPECT_GT(exact * 100 / total, 80);
+}
+
+// Sweep: the vector Atan2 differs from std::atan2 by a few ulps, which
+// occasionally shifts the LUT index; the tolerance contract is the same
+// +/-4 per channel, with a lower exact-pixel bar than linear/radial (whose
+// t chain is bit-identical).
+TEST(SWAccel, GradientSweepMatchesScalarReference) {
+  uint32_t state = 0x9e3779b9u;
+  constexpr int32_t kW = 40;
+  constexpr int32_t kH = 9;
+  std::vector<uint32_t> bitmap(kW * kH, 0xdeadbeefu);
+  int64_t exact = 0;
+  int64_t total = 0;
+
+  for (int round = 0; round < 60; round++) {
+    const TestGradient g = RandomSweep(state);
+    std::vector<float> seg_start, seg_end, colors;
+    std::vector<uint32_t> lut;
+    const skity::sw_accel::GradientParams p =
+        ToParams(g, &seg_start, &seg_end, &colors, &lut);
+    ASSERT_NE(nullptr, p.lut);
+    for (auto& px : bitmap) {
+      px = 0xdeadbeefu;
+    }
+    std::vector<Span> spans;
+    for (int32_t y = 0; y < kH; y++) {
+      spans.push_back(Span{0, y, kW, 255});
+      spans.push_back(Span{static_cast<int32_t>(NextRandom(state) % 10), y,
+                           static_cast<int32_t>(NextRandom(state) % 30) + 1,
+                           static_cast<int32_t>(NextRandom(state) % 256)});
+    }
+    ASSERT_TRUE(skity::sw_accel::FillGradientSpans(
+        p, BlendMode::kSrc, reinterpret_cast<uint8_t*>(bitmap.data()), kW * 4,
+        kW, kH, spans.data(), spans.size()));
+    std::vector<uint32_t> expect(kW * kH, 0xdeadbeefu);
+    for (const Span& span : spans) {
+      if (span.y < 0 || span.y >= kH || span.x >= kW || span.len <= 0) {
+        continue;
+      }
+      for (int32_t i = 0; i < span.len && span.x + i < kW; i++) {
+        expect[static_cast<size_t>(span.y) * kW + span.x + i] = GradientWordRef(
+            g, span.x + i, span.y, static_cast<uint8_t>(span.cover & 0xff));
+      }
+    }
+    for (size_t i = 0; i < expect.size(); i++) {
+      if (g.tile == skity::TileMode::kRepeat) {
+        const int32_t dx = static_cast<int32_t>(i % kW);
+        const int32_t dy = static_cast<int32_t>(i / kW);
+        const float tv = TestGradientT(g, dx + 0.5f, dy + 0.5f);
+        if (!std::isnan(tv) && std::abs(tv - 1.f) <= 4.f / (1 << 12)) {
+          continue;
+        }
+      }
+      total++;
+      if (expect[i] == bitmap[i]) {
+        exact++;
+        continue;
+      }
+      for (int shift = 0; shift < 32; shift += 8) {
+        const int32_t d = static_cast<int32_t>((expect[i] >> shift) & 0xff) -
+                          static_cast<int32_t>((bitmap[i] >> shift) & 0xff);
+        ASSERT_LE(d < 0 ? -d : d, 4) << "round " << round << " pixel " << i;
+      }
+    }
+  }
+  EXPECT_GT(exact * 100 / total, 40) << "exact " << exact << "/" << total;
+}
+
+// Conical: all three kernel cases (general two-root / near-one with the
+// ends swap / r1 > 1, radial degenerate, strip degenerate) against the
+// scalar mirror, plus transparent discriminant lanes (expected word 0).
+TEST(SWAccel, GradientConicalMatchesScalarReference) {
+  uint32_t state = 0x2545f491u;
+  constexpr int32_t kW = 40;
+  constexpr int32_t kH = 9;
+  std::vector<uint32_t> bitmap(kW * kH, 0xdeadbeefu);
+  int64_t exact = 0;
+  int64_t total = 0;
+  int case_counts[4] = {0, 0, 0, 0};  // kinds 0/1/2 + degenerate hits
+
+  for (int round = 0; round < 80; round++) {
+    TestGradient g;
+    if (round % 5 == 0) {
+      // Fixed fixtures sweeping the classifications: two-root general,
+      // swapped near-one, r1 > 1, radial degenerate, strip degenerate.
+      const float m[6] = {0.04f, 0.f, -0.7f, 0.f, 0.04f, -0.9f};
+      const skity::TileMode tiles[] = {
+          skity::TileMode::kClamp, skity::TileMode::kRepeat,
+          skity::TileMode::kMirror, skity::TileMode::kDecal};
+      const skity::TileMode tile = tiles[(round / 5) % 4];
+      // Fixture stop table (uniform 3 stops); the fixtures above only vary
+      // the geometry.
+      g.offsets.clear();
+      g.colors = {{0.9f, 0.1f, 0.1f, 0.4f},
+                  {0.1f, 0.9f, 0.1f, 0.85f},
+                  {0.1f, 0.1f, 0.9f, 1.f}};
+      switch (round / 5) {
+        case 0:
+          ASSERT_TRUE(
+              MakeConicalTest(0.f, 0.f, 0.25f, 1.f, 0.f, 0.75f, m, tile, &g));
+          break;
+        case 1:
+          ASSERT_TRUE(
+              MakeConicalTest(0.f, 0.f, 1.f, 1.f, 0.f, 0.f, m, tile, &g));
+          break;
+        case 2:
+          ASSERT_TRUE(
+              MakeConicalTest(0.f, 0.f, 3.f, 1.f, 0.f, 1.f, m, tile, &g));
+          break;
+        case 3:
+          ASSERT_TRUE(
+              MakeConicalTest(0.f, 0.f, 0.2f, 0.f, 0.f, 0.6f, m, tile, &g));
+          break;
+        default:
+          ASSERT_TRUE(
+              MakeConicalTest(0.f, 0.f, 0.5f, 1.f, 0.f, 0.5f, m, tile, &g));
+          break;
+      }
+      case_counts[0]++;
+    } else {
+      g = RandomConical(state);
+    }
+    std::vector<float> seg_start, seg_end, colors;
+    std::vector<uint32_t> lut;
+    const skity::sw_accel::GradientParams p =
+        ToParams(g, &seg_start, &seg_end, &colors, &lut);
+    ASSERT_NE(nullptr, p.lut);
+    for (auto& px : bitmap) {
+      px = 0xdeadbeefu;
+    }
+    std::vector<Span> spans;
+    for (int32_t y = 0; y < kH; y++) {
+      spans.push_back(Span{0, y, kW, 255});
+      spans.push_back(Span{static_cast<int32_t>(NextRandom(state) % 10), y,
+                           static_cast<int32_t>(NextRandom(state) % 30) + 1,
+                           static_cast<int32_t>(NextRandom(state) % 256)});
+    }
+    ASSERT_TRUE(skity::sw_accel::FillGradientSpans(
+        p, BlendMode::kSrc, reinterpret_cast<uint8_t*>(bitmap.data()), kW * 4,
+        kW, kH, spans.data(), spans.size()));
+    std::vector<uint32_t> expect(kW * kH, 0xdeadbeefu);
+    for (const Span& span : spans) {
+      if (span.y < 0 || span.y >= kH || span.x >= kW || span.len <= 0) {
+        continue;
+      }
+      for (int32_t i = 0; i < span.len && span.x + i < kW; i++) {
+        expect[static_cast<size_t>(span.y) * kW + span.x + i] = GradientWordRef(
+            g, span.x + i, span.y, static_cast<uint8_t>(span.cover & 0xff));
+      }
+    }
+    for (size_t i = 0; i < expect.size(); i++) {
+      if (g.tile == skity::TileMode::kRepeat) {
+        const int32_t dx = static_cast<int32_t>(i % kW);
+        const int32_t dy = static_cast<int32_t>(i / kW);
+        const float tv = TestGradientT(g, dx + 0.5f, dy + 0.5f);
+        if (!std::isnan(tv) && std::abs(tv - 1.f) <= 4.f / (1 << 12)) {
+          continue;
+        }
+      }
+      total++;
+      if (expect[i] == bitmap[i]) {
+        exact++;
+        continue;
+      }
+      for (int shift = 0; shift < 32; shift += 8) {
+        const int32_t d = static_cast<int32_t>((expect[i] >> shift) & 0xff) -
+                          static_cast<int32_t>((bitmap[i] >> shift) & 0xff);
+        ASSERT_LE(d < 0 ? -d : d, 4) << "round " << round << " pixel " << i;
+      }
+    }
+  }
+  EXPECT_GT(exact * 100 / total, 40) << "exact " << exact << "/" << total;
 }
 
 // Every mode must blend the very words the fetch produced: a kSrc run
@@ -485,8 +921,11 @@ TEST(SWAccel, GradientStagedModesBlendOwnFetch) {
     modes.push_back(static_cast<BlendMode>(m));
   }
 
-  for (int round = 0; round < 4; round++) {
-    const TestGradient g = RandomGradient(state);
+  for (int round = 0; round < 6; round++) {
+    // Rounds 0-3: linear/radial; round 4: sweep; round 5: conical.
+    TestGradient g = round < 4    ? RandomGradient(state)
+                     : round == 4 ? RandomSweep(state)
+                                  : RandomConical(state);
     std::vector<float> seg_start, seg_end, colors;
     std::vector<uint32_t> lut;
     const skity::sw_accel::GradientParams p =
@@ -597,7 +1036,8 @@ void DrawGradientScene(skity::Canvas* canvas) {
       skity::Shader::MakeRadial(center, 30.f, rad_colors, nullptr, 2));
   canvas->DrawRect(skity::Rect::MakeXYWH(30, 30, 60, 40), paint);
 
-  // Sweep: not accelerated; both arms run the legacy brush.
+  // Sweep (vector Atan2 on the accel arm) and a two-point conical (the
+  // Skia design-doc quadratic); both ride the LUT kernels now.
   const skity::Vec4 sweep_colors[] = {
       skity::Vec4{1.f, 0.f, 0.f, 1.f},
       skity::Vec4{0.f, 1.f, 0.f, 1.f},
@@ -605,6 +1045,16 @@ void DrawGradientScene(skity::Canvas* canvas) {
   paint.SetShader(skity::Shader::MakeSweep(center.x, center.y, 0.f, 360.f,
                                            sweep_colors, nullptr, 2));
   canvas->DrawRect(skity::Rect::MakeXYWH(0, 50, 40, 22), paint);
+
+  const skity::Vec4 con_colors[] = {
+      skity::Vec4{0.9f, 0.2f, 0.1f, 1.f},
+      skity::Vec4{0.1f, 0.2f, 0.9f, 1.f},
+  };
+  paint.SetShader(skity::Shader::MakeTwoPointConical(
+      skity::Point{10.f, 55.f, 0.f, 1.f}, 4.f,
+      skity::Point{30.f, 62.f, 0.f, 1.f}, 18.f, con_colors, nullptr, 2,
+      skity::TileMode::kClamp, 0));
+  canvas->DrawRect(skity::Rect::MakeXYWH(52, 50, 40, 22), paint);
 }
 
 }  // namespace
@@ -760,8 +1210,9 @@ TEST(SWAccel, GradientCanvasAccelMatchesLegacy) {
       ASSERT_LE(d < 0 ? -d : d, 4) << "pixel " << i << " shift " << shift;
     }
   }
-  // The sweep block falls back identically on both arms; the rest should be
-  // near-identical (differences are confined to LUT rounding).
+  // Sweep and conical ride the LUT kernels on the accel arm now; the arms
+  // differ only where the LUT rounding (and sweep's vector Atan2) leaves
+  // the scalar chain.
   EXPECT_GT(exact * 100 / (static_cast<int64_t>(kW) * kH), 80);
   // Non-no-op guard for the runtime switch: the LUT fetch and the scalar
   // chain round differently on real gradient interiors, so the arms must

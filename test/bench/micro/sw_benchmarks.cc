@@ -502,6 +502,60 @@ static void BM_SWDrawGradientMultiply(benchmark::State& state) {
 }
 BENCHMARK(BM_SWDrawGradientMultiply)->Unit(benchmark::kMicrosecond);
 
+// Sweep and conical gradients end to end: the accel arm runs the vector
+// Atan2 / conical quadratic kernels through the 512-entry LUT, the legacy
+// arm the scalar per-pixel chain (AccelToggle(false)). The fullscreen rect
+// pins the per-pixel fetch cost without clip or band effects.
+static void RunGradientAngularScene(benchmark::State& state, bool accel,
+                                    bool sweep) {
+  skity::Bitmap bitmap(400, 300, skity::AlphaType::kPremul_AlphaType);
+  auto canvas = skity::Canvas::MakeSoftwareCanvas(&bitmap);
+  skity::Vec4 colors[] = {
+      skity::Vec4{0.9f, 0.1f, 0.2f, 1.f},
+      skity::Vec4{0.1f, 0.8f, 0.3f, 0.7f},
+      skity::Vec4{0.2f, 0.3f, 0.9f, 1.f},
+  };
+  skity::Paint paint;
+  paint.SetAntiAlias(true);
+  if (sweep) {
+    paint.SetShader(skity::Shader::MakeSweep(200.f, 150.f, 45.f, 315.f, colors,
+                                             nullptr, 3,
+                                             skity::TileMode::kClamp));
+  } else {
+    paint.SetShader(skity::Shader::MakeTwoPointConical(
+        skity::Point{120.f, 100.f, 0.f, 1.f}, 10.f,
+        skity::Point{240.f, 200.f, 0.f, 1.f}, 260.f, colors, nullptr, 3,
+        skity::TileMode::kClamp, 0));
+  }
+  AccelToggle toggle(accel);
+  for (auto _ : state) {
+    canvas->DrawRect(skity::Rect::MakeWH(400.f, 300.f), paint);
+    benchmark::ClobberMemory();
+  }
+  long painted = 0;
+  for (uint32_t y = 0; y < bitmap.Height(); y++)
+    for (uint32_t x = 0; x < bitmap.Width(); x++)
+      if (bitmap.GetPixel(x, y) != 0) painted++;
+  state.SetLabel(std::string(accel ? "accel " : "legacy ") +
+                 std::to_string(painted));
+}
+
+static void BM_SWDrawSweepGradient(benchmark::State& state) {
+  RunGradientAngularScene(state, true, true);
+}
+
+static void BM_SWDrawSweepGradientLegacy(benchmark::State& state) {
+  RunGradientAngularScene(state, false, true);
+}
+
+static void BM_SWDrawConicalGradient(benchmark::State& state) {
+  RunGradientAngularScene(state, true, false);
+}
+
+static void BM_SWDrawConicalGradientLegacy(benchmark::State& state) {
+  RunGradientAngularScene(state, false, false);
+}
+
 static void BM_SWDrawGradientMultiplyLegacy(benchmark::State& state) {
   skity::Bitmap bitmap(400, 300, skity::AlphaType::kPremul_AlphaType);
   auto canvas = skity::Canvas::MakeSoftwareCanvas(&bitmap);
@@ -530,6 +584,10 @@ static void BM_SWDrawGradientMultiplyLegacy(benchmark::State& state) {
   }
 }
 BENCHMARK(BM_SWDrawGradientMultiplyLegacy)->Unit(benchmark::kMicrosecond);
+BENCHMARK(BM_SWDrawSweepGradient)->Unit(benchmark::kMicrosecond);
+BENCHMARK(BM_SWDrawSweepGradientLegacy)->Unit(benchmark::kMicrosecond);
+BENCHMARK(BM_SWDrawConicalGradient)->Unit(benchmark::kMicrosecond);
+BENCHMARK(BM_SWDrawConicalGradientLegacy)->Unit(benchmark::kMicrosecond);
 #endif
 
 // ---------------------------------------------------------------------------

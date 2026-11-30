@@ -78,6 +78,7 @@ constexpr char kSoftwareGoldenFilter[] =
     "GradientGolden.FallbackPathAndRRect:"
     "GradientGolden.RadialGradientFlags:"
     "GradientGolden.LinearGradientWithColorStops:"
+    "GradientGolden.SweepGradient:"
     "GradientGolden.GradientLocalCoordinates:"
     "GradientGolden.ImageShaderLocalCoordinates:"
     "ImageGolden.ShaderTileModesLinear:"

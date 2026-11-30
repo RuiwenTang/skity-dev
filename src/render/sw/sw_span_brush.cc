@@ -508,8 +508,10 @@ class ConicalGradientColorBrush : public GradientColorBrush {
 // one pass, for every blend mode (kSrc/kSrcOver fused, the rest staged).
 // The LUT fetch matches the scalar chain within about 2 per channel, so the
 // accepted configurations are the ones that tolerate that headroom;
-// everything else (sweep/conical, unpremul or non-RGBA surfaces, color
-// filters, degenerate gradients) keeps the legacy path.
+// everything else (unpremul or non-RGBA surfaces, color filters, negative
+// radii or fully degenerate gradients) keeps the legacy path. Sweep and
+// conical gradients join linear/radial: sweep evaluates Highway's vector
+// Atan2, conical runs the Skia design-doc quadratic through the same LUT.
 class AcceleratedGradientColorBrush : public GradientColorBrush {
  public:
   AcceleratedGradientColorBrush(std::vector<Span> const& spans, Bitmap* bitmap,
@@ -521,15 +523,26 @@ class AcceleratedGradientColorBrush : public GradientColorBrush {
         device_to_local_(device_to_local) {
     // The scalar twin that renders when the accelerator is disabled, trips
     // its Validate fuse, or rejects this configuration at draw time. This
-    // factory only creates the accelerated brush for linear/radial
-    // gradients, so the fallback is always one of the real legacy brushes -
-    // never the transparent unsupported-type base.
-    if (type == Shader::GradientType::kRadial) {
-      fallback_ = std::make_unique<RadialGradientColorBrush>(
-          spans, bitmap, color_filter, blend, info, type, device_to_local);
-    } else {
-      fallback_ = std::make_unique<LinearGradientColorBrush>(
-          spans, bitmap, color_filter, blend, info, type, device_to_local);
+    // factory only creates the accelerated brush for the four supported
+    // gradient types, so the fallback is always the matching real legacy
+    // brush - never the transparent unsupported-type base.
+    switch (type) {
+      case Shader::GradientType::kRadial:
+        fallback_ = std::make_unique<RadialGradientColorBrush>(
+            spans, bitmap, color_filter, blend, info, type, device_to_local);
+        break;
+      case Shader::GradientType::kSweep:
+        fallback_ = std::make_unique<SweepGradientColorBrush>(
+            spans, bitmap, color_filter, blend, info, type, device_to_local);
+        break;
+      case Shader::GradientType::kConical:
+        fallback_ = std::make_unique<ConicalGradientColorBrush>(
+            spans, bitmap, color_filter, blend, info, type, device_to_local);
+        break;
+      default:
+        fallback_ = std::make_unique<LinearGradientColorBrush>(
+            spans, bitmap, color_filter, blend, info, type, device_to_local);
+        break;
     }
   }
 
@@ -573,7 +586,13 @@ class AcceleratedGradientColorBrush : public GradientColorBrush {
       return false;
     }
     const Matrix m = PointsToUnit(info_, type_) * device_to_local_;
-    params_.type = type_ == Shader::GradientType::kRadial ? 1 : 0;
+    // Sweep bias/scale ride GradientInfo::radius (MakeSweepFull: bias = -t0,
+    // scale = 1/(t1 - t0)).
+    params_.type = type_ == Shader::GradientType::kSweep    ? 2
+                   : type_ == Shader::GradientType::kRadial ? 1
+                                                            : 0;
+    params_.sweep_bias = info_.radius[0];
+    params_.sweep_scale = info_.radius[1];
     params_.m00 = m.GetScaleX();
     params_.m01 = m.GetSkewX();
     params_.m02 = m.GetTranslateX();
@@ -586,6 +605,78 @@ class AcceleratedGradientColorBrush : public GradientColorBrush {
       // Degenerate transforms make t non-finite.
       if (!std::isfinite(v)) {
         return false;
+      }
+    }
+    if (type_ == Shader::GradientType::kConical) {
+      // Classify exactly like ConicalGradientColorBrush::OnPreBrush (same
+      // float expression order - the kernel mirrors these scalars).
+      Point c0 = info_.point[0];
+      Point c1 = info_.point[1];
+      float r0 = info_.radius[0];
+      float r1 = info_.radius[1];
+      if (r0 < 0 || r1 < 0) {
+        // The scalar brush paints these fully transparent; keep it there.
+        return false;
+      }
+      const float delta_center = (c1 - c0).Length();
+      const float delta_radius = std::abs(r1 - r0);
+      constexpr float kNearlyZero = 1.0f / (1 << 12);
+      auto fill_case_matrix = [&](const Point& a, const Point& b) {
+        const Matrix case_m = PointsToUnit(a, b);
+        params_.n00 = case_m.GetScaleX();
+        params_.n01 = case_m.GetSkewX();
+        params_.n02 = case_m.GetTranslateX();
+        params_.n10 = case_m.GetSkewY();
+        params_.n11 = case_m.GetScaleY();
+        params_.n12 = case_m.GetTranslateY();
+      };
+      if (delta_center < kNearlyZero) {
+        if (delta_radius < kNearlyZero) {
+          // Concentric equal radii: the scalar paints transparent; keep it.
+          return false;
+        }
+        params_.type = 4;
+        params_.conical_scale = 1.0 / delta_radius;
+        params_.conical_sign = delta_radius < 0 ? -1.f : 1.f;
+        params_.conical_bias = r0 / delta_radius;
+        params_.conical_c0x = c0.x;
+        params_.conical_c0y = c0.y;
+      } else if (delta_radius < kNearlyZero) {
+        params_.type = 5;
+        fill_case_matrix(c0, c1);
+        const float r = r0 / delta_center;
+        params_.conical_r2 = r * r;
+      } else {
+        params_.type = 3;
+        const bool swap01 = r1 < kNearlyZero;
+        if (swap01) {
+          std::swap(c0, c1);
+          std::swap(r0, r1);
+        }
+        const float f = r0 / (r0 - r1);
+        const Point cf = c0 * (1.f - f) + c1 * f;
+        const float r1n = r1 / (c1 - cf).Length();
+        params_.conical_f = f;
+        params_.conical_r1sq = r1n * r1n;
+        params_.conical_r1_kind =
+            std::abs(r1n - 1.f) < kNearlyZero ? 0 : (r1n > 1.f ? 1 : 2);
+        params_.conical_swap01 = swap01 ? 1 : 0;
+        fill_case_matrix(cf, c1);
+      }
+      const float case_values[6] = {params_.n00, params_.n01, params_.n02,
+                                    params_.n10, params_.n11, params_.n12};
+      const float scalar_values[5] = {params_.conical_f, params_.conical_r1sq,
+                                      params_.conical_scale,
+                                      params_.conical_bias, params_.conical_r2};
+      for (float v : case_values) {
+        if (!std::isfinite(v)) {
+          return false;
+        }
+      }
+      for (float v : scalar_values) {
+        if (!std::isfinite(v)) {
+          return false;
+        }
       }
     }
     params_.tile_mode = static_cast<int32_t>(info_.tile_mode);
@@ -640,7 +731,9 @@ std::unique_ptr<GradientColorBrush> GradientColorBrush::MakeGradientColorBrush(
 #ifdef SKITY_SW_ACCEL
   if (color_filter == nullptr && sw_accel::SupportsGradientMode(blend) &&
       (type == Shader::GradientType::kLinear ||
-       type == Shader::GradientType::kRadial) &&
+       type == Shader::GradientType::kRadial ||
+       type == Shader::GradientType::kSweep ||
+       type == Shader::GradientType::kConical) &&
       info.colors.size() >= 2 &&
       bitmap->GetAlphaType() == AlphaType::kPremul_AlphaType &&
       bitmap->GetColorType() == ColorType::kRGBA) {

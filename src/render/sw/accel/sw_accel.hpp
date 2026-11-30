@@ -92,14 +92,52 @@ bool SupportsSolidMode(BlendMode mode);
 // brush for speed: the difference is bounded by about 2 per channel, within
 // the GPU cross-tolerance.
 struct GradientParams {
-  // 0 = linear (t = u), 1 = radial (t = sqrt(u*u + v*v)).
+  // 0 = linear (t = u), 1 = radial (t = sqrt(u*u + v*v)), 2 = sweep
+  // (t = (Atan2(-v, -u) * 1/2pi + 0.5 + sweep_bias) * sweep_scale),
+  // 3 = conical general (two-point quadratic, Skia design-doc case),
+  // 4 = conical radial-degenerate (concentric circles, unequal radii),
+  // 5 = conical strip-degenerate (concentric circles, equal radii).
   int32_t type;
   // Entries of points_to_unit_ (the unit-space matrix in device coordinates).
   // u = ((x + 0.5f) * m00 + (y + 0.5f) * m01) + m02, likewise v with m1x.
+  // For conical types this is the device_to_local map; the case map below
+  // applies AFTER it (two MapPoint calls, never composed - the scalar chain's
+  // float order is kept).
   float m00, m01, m02;
   float m10, m11, m12;
   // skity::TileMode value (kClamp / kRepeat / kMirror / kDecal).
   int32_t tile_mode;
+
+  // Sweep (type 2): t = ((Atan2(-v, -u) * k1Over2Pi + 0.5f) + sweep_bias) *
+  // sweep_scale, the scalar SweepGradientColorBrush expression order.
+  float sweep_bias;
+  float sweep_scale;
+
+  // Conical (types 3-5): second map applied to (u, v).
+  // u2 = (u * n00 + v * n01) + n02, likewise v2 with n1x. Type 4 (radial
+  // degenerate) leaves this unused and subtracts/scales directly.
+  float n00, n01, n02;
+  float n10, n11, n12;
+  // General (type 3): f_ = r0/(r0-r1), renormalized r1^2, and the ends-swap
+  // flag (t flips to 1 - t at the end through a uniform branch).
+  float conical_f;
+  float conical_r1sq;
+  // Classification of the RENORMALIZED r1 against 1 (the scalar checks
+  // |r1 - 1| < kNearlyZero and r1 > 1 on the radius, not its square):
+  // 0 = near one (xt = (x^2+y^2)/2), 1 = r1 > 1 (single root), 2 = r1 < 1
+  // (guarded two-root case).
+  int32_t conical_r1_kind;
+  int32_t conical_swap01;
+  // Radial degenerate (type 4): scale = 1/|r1-r0| (abs), sign = +-1,
+  // bias = r0/|r1-r0|.
+  float conical_scale;
+  float conical_sign;
+  float conical_bias;
+  // Center of the radial-degenerate case (the map is (p_local - c0) * scale).
+  float conical_c0x;
+  float conical_c0y;
+  // Strip degenerate (type 5): r^2 with r = r0 / |c1 - c0|.
+  float conical_r2;
 
   // Stop table consumed by BuildGradientLUT (the kernels only read the LUT).
   bool use_offsets;  // explicit offsets present (legacy early-out applies)

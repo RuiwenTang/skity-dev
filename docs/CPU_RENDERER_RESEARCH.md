@@ -1331,15 +1331,13 @@ rows)/文字 run/cull_rect 重载/门卫(开关/单线程/聚合面积不足);
   shared_ptr 拷贝,实测 16 线程比串行慢 8×)——热路径逐切片调用
   color-space 机制的东西必须在调度侧解析一次。
 
-**剩余候选(优先级序,2026-11-30 调整)**:
-1. **sweep/conical 渐变 LUT 补齐**(提前到最优先):M1b 只覆盖
-   linear/radial,`MakeGradientColorBrush` 加速门与 kernel `type` 均
-   只有两态,sweep/conical 走标量 legacy 回退(逐像素 atan2/conical
-   判别式 + 完整 stop 链);
-2. **mipmap**(次优先;职责划分已定案并记录于顶部 M4 行:生成开关=
+**剩余候选(优先级序,2026-11-30 二次调整)**:
+1. **mipmap**(设计与职责划分已定案并记录于顶部 M4 行:生成开关=
    `TextureDescriptor.mipmapped` 资源属性、filter=绘制 SamplingOptions、
    内部 pixmap 上传不接;GPU 生成链与防呆守卫已写好,剩用户 Image
    opt-in 参数 + TextureKey 维度 + CPU 链路,两侧可独立落地);
+2. **AVX-512 评估**;(sweep/conical 渐变 LUT 补齐已落地,见下方
+   「Sweep/conical 渐变 LUT 补齐」节);
 2. **AVX-512 评估 + AVX2 独立 TU**(M1b 宽度泛化已留好缝,x86 主
    平台的直接收益);
 3. **扫描级并行**(长期,需边构建期 chop 的重构,海量微小 draw 的
@@ -1347,6 +1345,62 @@ rows)/文字 run/cull_rect 重载/门卫(开关/单线程/聚合面积不足);
 4. M3 推迟项(交叉容差 CI、Linux SwiftShader job)与 C API CPU
    surface 分支维持登记不变。
 
+
+### Sweep/conical 渐变 LUT 补齐(2026-11-30,M1b 遗留闭环)
+
+M1b 的梯度加速只覆盖 linear/radial(kernel `type` 两态),sweep/conical
+留标量 legacy。本切片把两者接入同一 512 项 LUT + SIMD 体系:
+
+- **`GradientParams.type` 扩到 6 态**:2=sweep、3=conical general
+  (Skia 设计文档二次方程)、4=conical 同心不等半径退化、5=conical
+  同心等半径退化;`GradientRunKernelT<bool kRadial,...>` 改
+  `<int kGradType, kBlendSrcOver>`(6×2=12 实例化),t 计算段
+  `if constexpr` 分派(独立块,不用 `else if constexpr`——cpplint
+  readability/braces 解析不了后者);
+- **sweep 用 vendored Highway contrib `hn::Atan2`**(`math-inl.h`,
+  accel TU 的 PUBLIC include,无需自写多项式):高精度、完整处理
+  ±0/象限符号(atan2(±0,-0)=±π 契约自带),表达式序严格左结合镜像
+  标量 `SweepGradientColorBrush`;向量 Atan2 与 std::atan2 差数个 ulp
+  → 偶发 LUT index ±1 → 落在既有 ±4/通道契约内(kernel 级测试的
+  exact 率门槛对 sweep 放宽到 >40%,linear/radial 保持 >80%);
+- **conical 三型全程 SIMD 化无超越函数**:判别式 `Sqrt`、双根
+  min/max 与 `xt<0` 透明经 mask 选择,分类标志(r1 near-one /
+  r1>1 / 两根、swap01、pick_min)全部在 BuildParams 预计算成 uniform
+  分支;**case 矩阵不做预合成**——标量链是 device_to_local 后二次
+  MapPoint,保 float 顺序(第二个矩阵进 params 的 n00..n12);
+- **透明语义**:conical 判别式/xt<0 的 pre-LerpColor 透明与 kDecal
+  mask 合一(kernel `zero_mask`),Validate 参考链以 NaN 标记透明
+  lane、期望词为 0;
+- **brush 侧逐行镜像 `OnPreBrush` 分类**(同 float 表达式序,含
+  `1.0/delta_radius` 的 double 除法),负半径与完全退化维持标量回退;
+  `fallback_` 增 Sweep/Conical 标量 brush 分支;
+- **接线**:`SelectGradientKernel` 改真 type switch,staged fetch 复用
+  同一选择器,`ValidateGradients` 增 6 fixture(3 general kind + 径向
+  退化 + 条带退化 + sweep × 4 tile)——Validate 保险丝是全局的,新
+  kernel 校验失败会整体静默回退,新测试以 `ASSERT_TRUE(FillGradient
+  Spans)` 锁死保险丝覆盖。
+
+**新增测试**:`GradientSweepMatchesScalarReference`(60 轮随机 sweep ×
+4 tile)、`GradientConicalMatchesScalarReference`(80 轮:固定 fixture
+× 4 tile 扫全部分类 + 随机含 swap 分支);staged 混合模式测试扩到
+sweep/conical 轮次;场景注释与 `GradientCanvasAccelMatchesLegacy` 更新
+(conical rect 进场景)。
+
+**golden**:新增 `GradientGolden.SweepGradient`(全弧/部分弧 45-315/
+mirror/repeat 四象限块,基线随本切片录制,进 software 白名单);8 个
+既有 conical case 全部通过。
+
+**实测(Release,arm64,全屏 400×300)**:sweep 加速 114μs vs 标量
+300μs = **2.6×**;conical 107 vs 288 = **2.7×**。
+
+**验证**:unit 1305+3skip;software golden-shape 116/116(accel 默认
+开)+ golden-text 两态;TSAN(SWAccel 梯度组)零报告;format/cpplint
+过。**预存性质澄清(stash 对照证实,非本切片引入)**:golden 基线在
+bf882776(premul stop 域插值)时代以 accel-on 输出录制——渐变类
+case 的基线里烤着 LUT 噪声,故 accel-off 全量 golden 有 1 个预存失配
+(`LinearGradientWithColorStops`,AA 对角边 ±50 级结构差)——accel
+开关的 golden 双态不可位稳定,两态验证以 kernel 级 accel-vs-标量
+容差测试 + accel-on golden 为准。
 
 ## 7. 性能预期(机制推算,待 M1 实测校准)
 

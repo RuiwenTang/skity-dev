@@ -11,6 +11,7 @@
 // are expressed against the full-width tags and adapt automatically; shuffle
 // control is built arithmetically from Iota instead of 16-byte tables.
 
+#include <hwy/contrib/math/math-inl.h>
 #include <hwy/highway.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -703,7 +704,15 @@ static inline void VariableSrcOverStore(V8 s8, uint8_t* HWY_RESTRICT dst,
 // partial group is stored masked; lanes past the span end and decal lanes
 // compute harmless values (the index is clamped into the LUT) that the
 // masked store / decal select discards.
-template <bool kRadial, bool kBlendSrcOver>
+// Gradient type axes for GradientRunKernelT (mirrors GradientParams::type).
+constexpr int kGradLinear = 0;
+constexpr int kGradRadial = 1;
+constexpr int kGradSweep = 2;
+constexpr int kGradConicalGeneral = 3;
+constexpr int kGradConicalRadial = 4;
+constexpr int kGradConicalStrip = 5;
+
+template <int kGradType, bool kBlendSrcOver>
 static void GradientRunKernelT(uint8_t* HWY_RESTRICT dst,
                                const GradientParams* gp, int32_t x, int32_t y,
                                size_t count, uint32_t cover) {
@@ -744,6 +753,19 @@ static void GradientRunKernelT(uint8_t* HWY_RESTRICT dst,
       p.tile_mode == static_cast<int32_t>(TileMode::kRepeat);
   // kMirror and kDecal keep t through RemapFloatTile's fall-through.
 
+  // Per-gradient uniform classification for the conical general case
+  // (mirrors ConicalGradientColorBrush::CalculateConical's branches; the
+  // kinds were computed at BuildParams time from the renormalized radius).
+  const bool conical_r1_near_one =
+      kGradType == kGradConicalGeneral && p.conical_r1_kind == 0;
+  const bool conical_r1_gt_one =
+      kGradType == kGradConicalGeneral && p.conical_r1_kind == 1;
+  const bool conical_pick_min = kGradType == kGradConicalGeneral &&
+                                p.conical_r1_kind == 2 &&
+                                1.0f - p.conical_f < 0.0f;
+  const bool conical_swap01 =
+      kGradType == kGradConicalGeneral && p.conical_swap01 != 0;
+
   // LUT addressing.
   const float lut_last = static_cast<float>(p.lut_entries - 1);
   const auto lut_scale = hn::Set(f32, lut_last);
@@ -761,17 +783,94 @@ static void GradientRunKernelT(uint8_t* HWY_RESTRICT dst,
         hn::ConvertTo(f32, hn::Add(hn::Set(i32, x + static_cast<int32_t>(px)),
                                    hn::Iota(i32, 0))),
         k05);
-    auto t = hn::Add(hn::Add(hn::Mul(fx, m00), hn::Mul(fy, m01)), m02);
-    if constexpr (kRadial) {
-      const auto v = hn::Add(hn::Add(hn::Mul(fx, m10), hn::Mul(fy, m11)), m12);
-      t = hn::Sqrt(hn::Add(hn::Mul(t, t), hn::Mul(v, v)));
+    const auto u0 = hn::Add(hn::Add(hn::Mul(fx, m00), hn::Mul(fy, m01)), m02);
+    auto t = u0;
+    // Lanes that a conical case proves transparent before LerpColor (strip
+    // discriminant < 0, general xt < 0); merged with decal below.
+    auto pre_transparent_mask = hn::MaskFalse(f32);
+    if constexpr (kGradType != kGradLinear) {
+      const auto v0 = hn::Add(hn::Add(hn::Mul(fx, m10), hn::Mul(fy, m11)), m12);
+      if constexpr (kGradType == kGradRadial) {
+        t = hn::Sqrt(hn::Add(hn::Mul(u0, u0), hn::Mul(v0, v0)));
+      }
+      if constexpr (kGradType == kGradSweep) {
+        // t = ((Atan2(-v, -u) * k1Over2Pi + 0.5f) + bias) * scale, the scalar
+        // SweepGradientColorBrush expression order. Highway's Atan2 handles
+        // the signed-zero quadrant contract (atan2(+-0, -0) = +-pi) itself.
+        const auto angle = hn::Atan2(f32, hn::Neg(v0), hn::Neg(u0));
+        constexpr float k1Over2Pi = 0.1591549430918f;
+        t = hn::Mul(
+            hn::Add(hn::Add(hn::Mul(angle, hn::Set(f32, k1Over2Pi)), kHalf),
+                    hn::Set(f32, p.sweep_bias)),
+            hn::Set(f32, p.sweep_scale));
+      }
+      if constexpr (kGradType == kGradConicalRadial) {
+        // t = |(p_local - c0) * scale| * sign - bias.
+        const auto px_ = hn::Mul(hn::Sub(u0, hn::Set(f32, p.conical_c0x)),
+                                 hn::Set(f32, p.conical_scale));
+        const auto py_ = hn::Mul(hn::Sub(v0, hn::Set(f32, p.conical_c0y)),
+                                 hn::Set(f32, p.conical_scale));
+        t = hn::Sub(
+            hn::Mul(hn::Sqrt(hn::Add(hn::Mul(px_, px_), hn::Mul(py_, py_))),
+                    hn::Set(f32, p.conical_sign)),
+            hn::Set(f32, p.conical_bias));
+      }
+      if constexpr (kGradType == kGradConicalStrip ||
+                    kGradType == kGradConicalGeneral) {
+        // Second MapPoint over the case matrix (never composed with the
+        // device_to_local map - the scalar chain's float order is kept).
+        const auto u2 = hn::Add(hn::Add(hn::Mul(u0, hn::Set(f32, p.n00)),
+                                        hn::Mul(v0, hn::Set(f32, p.n01))),
+                                hn::Set(f32, p.n02));
+        const auto v2 = hn::Add(hn::Add(hn::Mul(u0, hn::Set(f32, p.n10)),
+                                        hn::Mul(v0, hn::Set(f32, p.n11))),
+                                hn::Set(f32, p.n12));
+        if constexpr (kGradType == kGradConicalStrip) {
+          // t = r^2 - v2^2; negative discriminant -> transparent, else
+          // t = u2 + sqrt(t).
+          const auto disc =
+              hn::Sub(hn::Set(f32, p.conical_r2), hn::Mul(v2, v2));
+          pre_transparent_mask = hn::Lt(disc, zero);
+          t = hn::Add(u2, hn::Sqrt(hn::Max(disc, zero)));
+        } else {
+          // General two-point conical (https://skia.org/docs/dev/design/
+          // conical/): solve the quadratic for xt, t = f_ + (1-f_) * xt.
+          if (conical_r1_near_one) {
+            t = hn::Div(hn::Add(hn::Mul(u2, u2), hn::Mul(v2, v2)), two);
+          } else {
+            const auto m = hn::Set(f32, p.conical_r1sq - 1.0f);
+            const auto r1sq = hn::Set(f32, p.conical_r1sq);
+            const auto delta = hn::Add(hn::Mul(m, hn::Mul(v2, v2)),
+                                       hn::Mul(r1sq, hn::Mul(u2, u2)));
+            const auto s = hn::Sqrt(delta);
+            const auto xt1 = hn::Div(hn::Sub(s, u2), m);
+            auto xt = xt1;
+            if (!conical_r1_gt_one) {
+              const auto xt2 = hn::Div(hn::Sub(hn::Neg(s), u2), m);
+              xt = conical_pick_min ? hn::Min(xt1, xt2) : hn::Max(xt1, xt2);
+              // The scalar only accepts roots when the discriminant is
+              // positive; invalid lanes fall back to xt = -1 (transparent).
+              xt = hn::IfThenElse(hn::Gt(delta, zero), xt, hn::Set(f32, -1.0f));
+            }
+            pre_transparent_mask = hn::Lt(xt, zero);
+            t = hn::Add(hn::Set(f32, p.conical_f),
+                        hn::Mul(hn::Set(f32, 1.0f - p.conical_f), xt));
+          }
+          if (conical_swap01) {
+            t = hn::Sub(one, t);
+          }
+        }
+      }
     }
     // FloatNearlyZero snaps (<=), else-if order.
     t = hn::IfThenElse(hn::Le(hn::Abs(t), kEps), zero, t);
     t = hn::IfThenElse(hn::Le(hn::Abs(hn::Sub(t, one)), kEps), one, t);
-    // kDecal outside [0, 1) -> transparent, checked before remapping.
-    const auto decal_mask =
-        decal ? hn::Or(hn::Lt(t, zero), hn::Ge(t, one)) : hn::MaskFalse(f32);
+    // kDecal outside [0, 1) -> transparent, checked before remapping; conical
+    // transparency (discriminant / xt) was decided before the snap.
+    const auto zero_mask = decal
+                               ? hn::Or(hn::Or(hn::Lt(t, zero), hn::Ge(t, one)),
+                                        pre_transparent_mask)
+                               : pre_transparent_mask;
     // RemapFloatTile.
     if (clamp_tile) {
       t = hn::Max(zero, hn::Min(one, t));
@@ -834,7 +933,7 @@ static void GradientRunKernelT(uint8_t* HWY_RESTRICT dst,
     }
     auto word = hn::BitCast(u32, hn::Combine(d8, hn::TruncateTo(d8h, w16hi),
                                              hn::TruncateTo(d8h, w16lo)));
-    word = hn::IfThenElse(hn::RebindMask(u32, decal_mask), hn::Zero(u32), word);
+    word = hn::IfThenElse(hn::RebindMask(u32, zero_mask), hn::Zero(u32), word);
 
     const size_t rem = count - px;
     if constexpr (!kBlendSrcOver) {
@@ -860,26 +959,79 @@ static void GradientRunKernelT(uint8_t* HWY_RESTRICT dst,
 void GradientRunLinearSrcKernel(uint8_t* HWY_RESTRICT dst,
                                 const GradientParams* gp, int32_t x, int32_t y,
                                 size_t count, uint32_t cover) {
-  GradientRunKernelT<false, false>(dst, gp, x, y, count, cover);
+  GradientRunKernelT<kGradLinear, false>(dst, gp, x, y, count, cover);
 }
 
 void GradientRunRadialSrcKernel(uint8_t* HWY_RESTRICT dst,
                                 const GradientParams* gp, int32_t x, int32_t y,
                                 size_t count, uint32_t cover) {
-  GradientRunKernelT<true, false>(dst, gp, x, y, count, cover);
+  GradientRunKernelT<kGradRadial, false>(dst, gp, x, y, count, cover);
+}
+
+void GradientRunSweepSrcKernel(uint8_t* HWY_RESTRICT dst,
+                               const GradientParams* gp, int32_t x, int32_t y,
+                               size_t count, uint32_t cover) {
+  GradientRunKernelT<kGradSweep, false>(dst, gp, x, y, count, cover);
+}
+
+void GradientRunConicalGeneralSrcKernel(uint8_t* HWY_RESTRICT dst,
+                                        const GradientParams* gp, int32_t x,
+                                        int32_t y, size_t count,
+                                        uint32_t cover) {
+  GradientRunKernelT<kGradConicalGeneral, false>(dst, gp, x, y, count, cover);
+}
+
+void GradientRunConicalRadialSrcKernel(uint8_t* HWY_RESTRICT dst,
+                                       const GradientParams* gp, int32_t x,
+                                       int32_t y, size_t count,
+                                       uint32_t cover) {
+  GradientRunKernelT<kGradConicalRadial, false>(dst, gp, x, y, count, cover);
+}
+
+void GradientRunConicalStripSrcKernel(uint8_t* HWY_RESTRICT dst,
+                                      const GradientParams* gp, int32_t x,
+                                      int32_t y, size_t count, uint32_t cover) {
+  GradientRunKernelT<kGradConicalStrip, false>(dst, gp, x, y, count, cover);
 }
 
 // kSrcOver variants: fetch, then blend as a variable-src SrcOver.
 void GradientRunLinearSrcOverKernel(uint8_t* HWY_RESTRICT dst,
                                     const GradientParams* gp, int32_t x,
                                     int32_t y, size_t count, uint32_t cover) {
-  GradientRunKernelT<false, true>(dst, gp, x, y, count, cover);
+  GradientRunKernelT<kGradLinear, true>(dst, gp, x, y, count, cover);
 }
 
 void GradientRunRadialSrcOverKernel(uint8_t* HWY_RESTRICT dst,
                                     const GradientParams* gp, int32_t x,
                                     int32_t y, size_t count, uint32_t cover) {
-  GradientRunKernelT<true, true>(dst, gp, x, y, count, cover);
+  GradientRunKernelT<kGradRadial, true>(dst, gp, x, y, count, cover);
+}
+
+void GradientRunSweepSrcOverKernel(uint8_t* HWY_RESTRICT dst,
+                                   const GradientParams* gp, int32_t x,
+                                   int32_t y, size_t count, uint32_t cover) {
+  GradientRunKernelT<kGradSweep, true>(dst, gp, x, y, count, cover);
+}
+
+void GradientRunConicalGeneralSrcOverKernel(uint8_t* HWY_RESTRICT dst,
+                                            const GradientParams* gp, int32_t x,
+                                            int32_t y, size_t count,
+                                            uint32_t cover) {
+  GradientRunKernelT<kGradConicalGeneral, true>(dst, gp, x, y, count, cover);
+}
+
+void GradientRunConicalRadialSrcOverKernel(uint8_t* HWY_RESTRICT dst,
+                                           const GradientParams* gp, int32_t x,
+                                           int32_t y, size_t count,
+                                           uint32_t cover) {
+  GradientRunKernelT<kGradConicalRadial, true>(dst, gp, x, y, count, cover);
+}
+
+void GradientRunConicalStripSrcOverKernel(uint8_t* HWY_RESTRICT dst,
+                                          const GradientParams* gp, int32_t x,
+                                          int32_t y, size_t count,
+                                          uint32_t cover) {
+  GradientRunKernelT<kGradConicalStrip, true>(dst, gp, x, y, count, cover);
 }
 
 // ---------------------------------------------------------------------------
