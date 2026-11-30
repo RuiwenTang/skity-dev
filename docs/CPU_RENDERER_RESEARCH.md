@@ -153,14 +153,23 @@ RLE `Span{x,y,len,cover}`,消费端 `BrushH` 又解压回稠密 `pm_colors[]` �
 | M4 主体 ✅(2026-11-30,AVX-512/mipmap 延后) | SWContext 进程级配置载体 ✅ → 单 draw
   blend-band 并行 ✅(2.8-8.8×,扫描-band 三方案否决后切分点上移)→ **DisplayList 重入批并行 ✅**
   (capture-task + 行带重放,详见下方「M4 阶段结论」)。AVX-512 评估、mipmap 延后。**mipmap 现状
-  (2026-11-24 摸底):两侧均未端到端实现——GPU 采样器描述符已传
-  MipmapMode(gpu_sampler.cc)但 `FindOrCreateTexture` 构造 TextureImpl
-  恒 `mipmapped_=false`,`UploadTextureImage` 永远单 level,
-  GenerateMipmaps(vk/gl/web blit pass 已写好)从不触发,请求即被硬件
-  LOD clamp 退化为 base-level;CPU `BitmapSampler` 与 M2-1 `ImageParams`
-  均不读 MipmapMode。落地必须两侧同步(GPU 接通 mip 链生成 + 纹理缓存
-  key 加 mipmap 维度;CPU mip 链缓存 keyed on pixmap、LOD 按 span 预
-  计算、kLinear 跨级混合),验收用小图大缩放棋盘(摩尔纹)对 GPU | 基准驱动 |
+  (2026-11-24 摸底,2026-11-30 复核修正):**职责已定:生成开关(内存
+  +33%,用户显式开启)= 资源属性,走 `TextureDescriptor.mipmapped`;
+  filter 请求 = 绘制的 `SamplingOptions.mipmap`;内部 pixmap 上传路径
+  不接(维持现状)。**GPU 链路比摸底时更完整**:`UploadTextureImage`
+  的 level count → mip 纹理 → GenerateMipmaps blit pass(vk/gl/web/mtl)
+  全部写好(texture_manager.cc:121-166),采样半已直通绘制
+  SamplingOptions 且带 `mip_level_count==1 → kNone` 防呆守卫
+  (wgx_utils.cc:795-802);缺的仅是内部 Pixmap→Texture 创建路径不走
+  descriptor(`FindOrCreateTexture` 四参构造 `mipmapped_` 恒 false,
+  全仓库无置位点)——而按上述职责划分**内部路径本就不该接**,带 flag
+  的用户 Image 走带 descriptor 的创建即可。剩余:TextureKey 加 mipmap
+  维度(同 pixmap 的 flag/非 flag 两条纹理防撞)+ 用户侧 Image 创建
+  opt-in 参数(公开 API 小改)。CPU 侧同构:mip 链只为 flag 图片生成
+  (缓存 keyed on pixmap+flag)、`BitmapSampler`/`ImageParams` 读
+  MipmapMode(kNearest 选级、kLinear 跨级)、LOD 按 span 从仿射 scale
+  预计算;未开 flag 的图片即使绘制传 kLinear 也维持 base-level(两侧
+  对齐,内存代价显式化)。验收用小图大缩放棋盘(摩尔纹)对 GPU | 基准驱动 |
 
 **M1a 实测记录(2026-11,arm64,commit a4d3cd13)**:
 - 关键教训:第一版把不透明内部段也塞进稠密累计,纯光栅化基准回归 11.5×
