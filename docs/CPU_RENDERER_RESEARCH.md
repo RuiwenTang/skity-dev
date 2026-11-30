@@ -1402,6 +1402,41 @@ case 的基线里烤着 LUT 噪声,故 accel-off 全量 golden 有 1 个预存�
 开关的 golden 双态不可位稳定,两态验证以 kernel 级 accel-vs-标量
 容差测试 + accel-on golden 为准。
 
+### main 合入与缺口重评(2026-11-30,merge 1d72acb6 + 16ff92a0)
+
+main 新进 8 个软绘提交(#610-#618),与分支并行演进后合入(merge 方式,
+17 冲突)。**调和原则**:blend 子系统保持 WGSL 对齐标量链——accel
+Validate 保险丝以 `PorterDuffBlend` 为已知答案,main 的 #610/#615
+标量重写(高级混合 + SSE2/NEON `PorterDuffBlendRow` +
+`color_priv_neon/sse2.hpp`)不采纳、登记为回退路径候选;image filter
+取 main #614 统一 `DrawFiltered` 管线(矩阵/颜色/组合 filter,新
+`OnFilter` 签名,`inputs_` 链保留 + `ComposeImageFilter` 超集);
+brush + render target 保持成对的 brush 侧 coverage 折叠(含
+MulDiv255Round 修复)与 `BlendGlyphMaskRect` accel 参考。
+
+**功能缺口重评**(main 测试套即规格,禁用项即缺口清单):
+1. **写入侧 coverage 语义(#611 port,最高优先)**:GPU 忠实语义是
+   `lerp(dst, blend结果, coverage)` 在写入时插值;我们的管线 pre-blend
+   折叠(对 SrcOver 代数等价且位精确,kClear/kPlus/ATop 等非可分离
+   模式结构性偏差:目标被丢失/舍入差 2 级)。main 的 5 个规格测试
+   禁用中,即本项的实现规格;涉及 brush 折叠外推、staged fetch 去
+   coverage、写入插值、Validate 参考更新;
+2. **BGRA/unpremul 目标布局写入**(同族):标量写入路径 premul-RGBA
+   字序假设,布局感知写入缺失(3 个禁用测试);
+3. **BlendColorFilter 的 premul 组合序**:探针证实 paint color filter
+   kSrcIn 在 premul 链上 RGB 被清零(main 出 R=64)——待归因;
+4. main 标量路径的 SSE2/NEON(#615)未采纳:回退路径(非 accel 配置:
+   color filter/cubic/非 RGBA/保险丝熄灭)的加速候选,与 1 有耦合
+   (其 coverage 语义是写入侧);
+5. **mipmap**(职责划分已定案,不受本次合并影响)。
+
+**基线重录**:6 个 blur/文本 golden(0.03-0.3% 差异,旧管线输出;
+main 自带基线全过,合并后渲染正确);`blend_mode_advanced_grid_sw.png`
+等 main CI 时代的 software 基线随合并进入并通过。
+
+**验证**:unit 1359 过 + 3 skip + 7 禁用(缺口规格);software
+golden-shape/text 全绿;TSAN accel 套件干净。
+
 ## 7. 性能预期(机制推算,待 M1 实测校准)
 
 > **校准状态(2026-11)**:以下为开工前的机制推算,现在有实测锚点了。
