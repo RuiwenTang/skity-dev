@@ -290,6 +290,16 @@ add_subdirectory(include)
 # source files
 add_subdirectory(src)
 
+# Keep scalar and SIMD results equal at A8 rounding and nearest-texel boundaries.
+if(CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$")
+  set(skity_fp_contract_option "-ffp-contract=off")
+  if(CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+    set(skity_fp_contract_option "/clang:-ffp-contract=off")
+  endif()
+  set_property(SOURCE src/render/text/atlas/blurred_glyph_x86.cc src/render/sw/sw_span_brush.cc
+               APPEND PROPERTY COMPILE_OPTIONS "${skity_fp_contract_option}")
+endif()
+
 # source group for Xcode and Visual Studio
 get_target_property(SKITY_SRC skity SOURCES)
 

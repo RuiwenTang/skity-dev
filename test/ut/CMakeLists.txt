@@ -94,6 +94,7 @@ add_executable(skity_unit_test
     graphic/blend_mode_test.cc
     graphic/color_transform_test.cc
     graphic/image_test.cc
+    graphic/paint_test.cc
     graphic/path_measure_test.cc
     graphic/path_2d_test.cc
     graphic/path_test.cc
@@ -131,6 +132,7 @@ add_executable(skity_unit_test
     recorder/display_list_region_test.cc
     recorder/display_list_rtree_test.cc
     text/atlas_glyph_test.cc
+    text/blurred_glyph_test.cc
     text/glyph_image_test.cc
     text/glyph_fallback_test.cc
     text/glyph_run_test.cc

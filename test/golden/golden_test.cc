@@ -23,6 +23,7 @@ constexpr char kSoftwareGoldenFilter[] =
     "BlendModeGolden.Exclusion:BlendModeGolden.Multiply:"
     "BlendModeGolden.Hue:BlendModeGolden.Saturation:"
     "BlendModeGolden.Color:BlendModeGolden.Luminosity:"
+    "BlendModeGolden.Screen:BlendModeGolden.AdvancedBlendModeGrid:"
     "ColorSpaceGolden.DisplayP3TargetDecodeBaseline:"
     "ColorSpaceGolden.P3TargetSpaceImagePassthrough:"
     "ColorSpaceGolden.P3TargetSpacePaintColor:"
@@ -34,6 +35,8 @@ constexpr char kSoftwareGoldenFilter[] =
     "ColorSpaceGolden.P3DeclaredStopsPassThroughOnP3Target:"
     "ColorSpaceGolden.AdobeRGBTargetPassthroughAndPaint:"
     "ColorSpaceGolden.AdobeRGBTargetResolvesSRGBImage:"
+    "ColorSpaceDropShadowGPU.DeclaredShadowMatchesImageOnSRGBTarget:"
+    "ColorSpaceDropShadowGPU.LegacyShadowRidesIntoP3Target:"
     "ShapeGolden.DrawEmptyPath:ShapeGolden.DrawDegenerateCubic:"
     "ShapeGolden.StrokeMiterLimit:ShapeGolden.WindingContours:"
     "ShapeGolden.EvenOddContours:SimpleShapeGolden.DrawFilledRect:"
@@ -94,12 +97,20 @@ constexpr char kSoftwareGoldenFilter[] =
     "ImageFilterGolden.BlurFilter_10_5_Perspective:"
     "ImageFilterGolden.DropShadow_0_0_10_10:"
     "ShapeGolden.ScaledBlurMaskFilter:"
+    "ImageFilterGolden.DropShadow_0_0_10_10:"
+    "ImageFilterGolden.DropShadow_10_n10_0_0:"
+    "ImageFilterGolden.DropShadow_10_n10_5_5:"
+    "ImageFilterGolden.Matrix_translate_50_50:"
+    "ImageFilterGolden.RotateMatrix_10_deg_50_50:"
+    "ImageFilterGolden.ComposeBlurMatrix:"
+    "ImageFilterGolden.LocalMatrixColorFilter:"
     "InitialColorClearGolden.RetainedFrames:"
     "RecorderGolden.DisplayListCullRectClipDrawPaint:"
     "RecorderGolden.DisplayListCullRectClipRestoreToCount:"
     "RecorderGolden.DisplayListSaveLayerSetResetMatrix:"
     "SaveLayerGolden.ResetMatrixDrawColorFillsLayer:"
-    "SoftwareTextGolden.PositionedGlyphs:SoftwareTextGolden.ClipRect";
+    "SoftwareTextGolden.PositionedGlyphs:SoftwareTextGolden.ClipRect:"
+    "TextGolden.BlobRunPositions";
 
 }  // namespace
 

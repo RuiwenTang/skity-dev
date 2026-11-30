@@ -53,11 +53,11 @@ class ImageFilterBase : public ImageFilter {
   static Rect ApproximateFilteredBounds(const Rect& src, float radius_x,
                                         float radius_y);
 #if defined(SKITY_CPU)
+  static bool InheritColorSpace(Bitmap& bitmap, const Bitmap& source);
   static void BlurBitmapToCanvas(Canvas* canvas, Bitmap& bitmap,
                                  const Rect& filter_bounds, const Paint& paint,
                                  float radius_x, float radius_y);
-  virtual void OnFilter(Canvas*, Bitmap&, const Rect& filter_bounds,
-                        const Rect& content_bounds, const Paint&) const {}
+  virtual void OnFilter(Canvas*, Bitmap&, const Rect&, const Paint&) const {}
 #endif
   ~ImageFilterBase() override = default;
 
@@ -69,10 +69,6 @@ class ImageFilterBase : public ImageFilter {
   virtual Color GetColor() const { return Color_TRANSPARENT; }
 
   virtual ImageFilterType GetType() const = 0;
-
-  /// Source filters this node consumes (GPU-style input chain); a node
-  /// with an input filters that first, then applies itself.
-  const std::vector<ImageFilter*>& GetInputs() const { return inputs_; }
 
   void FlattenToBuffer(WriteBuffer& buffer) const override;
 
@@ -104,7 +100,7 @@ class BlurImageFilter : public ImageFilterBase {
   float GetRadiusY() const override { return radius_y_; }
 #if defined(SKITY_CPU)
   void OnFilter(Canvas* canvas, Bitmap& bitmap, const Rect& filter_bounds,
-                const Rect& content_bounds, const Paint& paint) const override;
+                const Paint& paint) const override;
 #endif
 
   ImageFilterType GetType() const override { return ImageFilterType::kBlur; }
@@ -148,7 +144,7 @@ class DropShadowImageFilter : public ImageFilterBase {
   }
 #if defined(SKITY_CPU)
   void OnFilter(Canvas* canvas, Bitmap& bitmap, const Rect& filter_bounds,
-                const Rect& content_bounds, const Paint& paint) const override;
+                const Paint& paint) const override;
 #endif
 
   ImageFilterType GetType() const override {
@@ -190,7 +186,7 @@ class MorphologyImageFilter : public ImageFilterBase {
   float GetRadiusY() const override { return radius_y_; }
 #if defined(SKITY_CPU)
   void OnFilter(Canvas* canvas, Bitmap& bitmap, const Rect& filter_bounds,
-                const Rect& content_bounds, const Paint& paint) const override;
+                const Paint& paint) const override;
 #endif
 
   /**
@@ -224,20 +220,16 @@ class MatrixImageFilter : public ImageFilterBase {
 
   const Matrix& GetMatrix() const { return matrix_; }
 
-#if defined(SKITY_CPU)
-  void OnFilter(Canvas* canvas, Bitmap& bitmap, const Rect& filter_bounds,
-                const Rect& content_bounds, const Paint& paint) const override;
-#endif
-
   ImageFilterType GetType() const override { return ImageFilterType::kMatix; }
 
   Rect ComputeFastBounds(const Rect& src) const override {
-    Rect result;
-    if (matrix_.MapRect(&result, src)) {
-      return result;
-    }
-    return src;
+    return matrix_.MapRect(src);
   }
+
+#if defined(SKITY_CPU)
+  void OnFilter(Canvas* canvas, Bitmap& bitmap, const Rect& filter_bounds,
+                const Paint& paint) const override;
+#endif
 
   std::string_view ProcName() const override;
 
@@ -261,7 +253,7 @@ class ColorFilterImageFilter : public ImageFilterBase {
 
 #if defined(SKITY_CPU)
   void OnFilter(Canvas* canvas, Bitmap& bitmap, const Rect& filter_bounds,
-                const Rect& content_bounds, const Paint& paint) const override;
+                const Paint& paint) const override;
 #endif
 
   std::string_view ProcName() const override;
@@ -284,11 +276,6 @@ class ComposeImageFilter : public ImageFilterBase {
     return ImageFilterType::kCompose;
   };
 
-#if defined(SKITY_CPU)
-  void OnFilter(Canvas* canvas, Bitmap& bitmap, const Rect& filter_bounds,
-                const Rect& content_bounds, const Paint& paint) const override;
-#endif
-
   std::shared_ptr<ImageFilter> GetOuter() const { return outer_; }
 
   std::shared_ptr<ImageFilter> GetInner() const { return inner_; }
@@ -308,6 +295,11 @@ class ComposeImageFilter : public ImageFilterBase {
 
     return outer_->ComputeFastBounds(inner_->ComputeFastBounds(src));
   }
+
+#if defined(SKITY_CPU)
+  void OnFilter(Canvas* canvas, Bitmap& bitmap, const Rect& filter_bounds,
+                const Paint& paint) const override;
+#endif
 
   std::string_view ProcName() const override { return "SkComposeImageFilter"; }
 

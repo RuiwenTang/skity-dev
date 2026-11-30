@@ -19,6 +19,7 @@
 #ifdef SKITY_SW_ACCEL
 #include "src/render/sw/accel/sw_accel.hpp"
 #endif
+#include "src/base/fixed_types.hpp"
 #include "src/effect/color_filter_base.hpp"
 #include "src/effect/gradient_fallback.hpp"
 #include "src/effect/image_filter_base.hpp"
@@ -843,37 +844,48 @@ void SWCanvas::OnDrawBlob(const TextBlob* blob, float x, float y,
     return;
   }
 
-  for (auto const& run : blob->GetTextRun()) {
-    auto typeface = run.LockTypeface();
-    auto const& glyphs = run.GetGlyphInfo();
-    if (!typeface || glyphs.empty()) {
+  if (paint.GetImageFilter()) {
+    auto bounds = blob->GetBoundsRect().MakeOffset(x, y);
+    if (!bounds.IsEmpty()) {
+      DrawFiltered(ComputeBoundsIfStroke(bounds.MakeOutset(1, 1), paint), paint,
+                   [&](SWCanvas& canvas, const Paint& source) {
+                     canvas.OnDrawBlob(blob, x, y, source);
+                   });
+    }
+    return;
+  }
+
+  float advance_x = 0.f;
+  for (const auto& run : blob->GetTextRun()) {
+    const Font& font = run.GetFont();
+    const auto& glyphs = run.GetGlyphInfo();
+    if (!font.GetTypeface() || glyphs.empty()) {
       continue;
     }
 
-    Font font(typeface, run.GetFontSize());
-    std::vector<float> pos_y{};
-    std::vector<float> pos_x{};
-    if (run.GetPosX().empty()) {
-      // this this slow, but cpu raster is not performance sensitive
-      // std::vector<GlyphData> glyphs(run.GetGlyphInfo().size());
-      std::vector<const GlyphData*> glyph_data(glyphs.size());
-      font.LoadGlyphMetrics(glyphs.data(), glyphs.size(), glyph_data.data(),
-                            paint);
-
-      for (auto const& glyph : glyph_data) {
-        pos_x.emplace_back(x + glyph->GetHoriBearingX());
-        pos_y.emplace_back(y);
-
-        x += glyph->AdvanceX();
+    const auto& run_x = run.GetPosX();
+    const size_t count =
+        run_x.empty() ? glyphs.size() : std::min(glyphs.size(), run_x.size());
+    std::vector<float> pos_x(count);
+    std::vector<float> pos_y(count, y);
+    if (run_x.empty()) {
+      std::vector<const GlyphData*> metrics(count);
+      font.LoadGlyphMetrics(glyphs.data(), count, metrics.data(), paint);
+      for (size_t i = 0; i < count; ++i) {
+        pos_x[i] = x + advance_x;
+        advance_x += metrics[i]->AdvanceX();
       }
     } else {
-      pos_y.resize(run.GetPosX().size(), y);
-      for (auto rx : run.GetPosX()) {
-        pos_x.emplace_back(rx + x);
+      const auto& run_y = run.GetPosY();
+      for (size_t i = 0; i < count; ++i) {
+        pos_x[i] = x + run_x[i];
+        if (i < run_y.size()) {
+          pos_y[i] += run_y[i];
+        }
       }
     }
 
-    this->DrawGlyphsInternal(static_cast<int32_t>(glyphs.size()), glyphs.data(),
+    this->DrawGlyphsInternal(static_cast<uint32_t>(count), glyphs.data(),
                              pos_x.data(), pos_y.data(), font, paint);
   }
 }
@@ -881,6 +893,9 @@ void SWCanvas::OnDrawBlob(const TextBlob* blob, float x, float y,
 void SWCanvas::OnDrawGlyphs(uint32_t count, const GlyphID* glyphs,
                             const float* position_x, const float* position_y,
                             const Font& font, const Paint& paint) {
+  if (count == 0) {
+    return;
+  }
   if (PeekLayerStack()) {
     PeekLayerStack()->canvas->OnDrawGlyphs(count, glyphs, position_x,
                                            position_y, font, paint);
@@ -1347,85 +1362,72 @@ std::unique_ptr<SWSpanBrush> SWCanvas::CreateBrushFromDescriptor(
                                            descriptor.blend, descriptor.color);
 }
 
-void SWCanvas::HandleFilter(Path const& path, Paint const& paint) {
-  Paint work_paint = paint;
-  work_paint.SetMaskFilter(nullptr);
-  work_paint.SetImageFilter(nullptr);
-
+template <typename Draw>
+void SWCanvas::DrawFiltered(const Rect& bounds, const Paint& paint, Draw draw) {
+  if (bounds.IsEmpty()) {
+    return;
+  }
   auto mask_filter = paint.GetMaskFilter();
   auto image_filter = As_IFB(paint.GetImageFilter().get());
-  auto bounds = ComputeBoundsIfStroke(path.GetBounds(), paint);
 
-  Rect filter_bounds;
-  if (mask_filter) {
-    filter_bounds = ImageFilterBase::ApproximateFilteredBounds(
-        bounds, mask_filter->GetBlurRadius(), mask_filter->GetBlurRadius());
-  } else {
-    // The image filter's own fast bounds: a matrix transform or a shadow
-    // offset grows the layer beyond the blur radii.
-    filter_bounds = ImageFilterBase::ApproximateFilteredBounds(
-        image_filter->ComputeFastBounds(bounds), 0, 0);
+  const float radius_x =
+      mask_filter ? mask_filter->GetBlurRadius() : image_filter->GetRadiusX();
+  const float radius_y =
+      mask_filter ? mask_filter->GetBlurRadius() : image_filter->GetRadiusY();
+  auto filter_bounds =
+      ImageFilterBase::ApproximateFilteredBounds(bounds, radius_x, radius_y);
+  Bitmap bitmap(float_saturate2int(filter_bounds.Width()),
+                float_saturate2int(filter_bounds.Height()), kPremul_AlphaType);
+  if (!ImageFilterBase::InheritColorSpace(bitmap, *bitmap_)) {
+    return;
   }
+  SWCanvas surface(&bitmap);
+  surface.Translate(-filter_bounds.Left(), -filter_bounds.Top());
+  Paint source = paint;
+  source.SetImageFilter(nullptr);
+  source.SetMaskFilter(nullptr);
+  source.SetColorFilter(nullptr);
+  source.SetBlendMode(BlendMode::kSrcOver);
+  draw(surface, source);
 
-  // The layer covers the unexpanded content rect: filters grow their own
-  // output (blur/drop-shadow pads the halo, matrix maps the rect), and it
-  // lives in the target canvas' color space so filters that resolve
-  // declared colors (drop shadow) land in the right space.
-  Bitmap bitmap(bounds.Width(), bounds.Height(), AlphaType::kPremul_AlphaType);
-  bitmap.GetPixmap()->SetColorInfo(AlphaType::kPremul_AlphaType,
-                                   ColorType::kRGBA,
-                                   bitmap_->GetPixmap()->GetColorSpace());
-
-  auto temp_canvas = Canvas::MakeSoftwareCanvas(&bitmap);
-  temp_canvas->Translate(-bounds.Left(), -bounds.Top());
-  temp_canvas->DrawPath(path, work_paint);
-
+  // Source opacity is already in the bitmap. Filter its colors and blend with
+  // the destination once, after evaluating the image filter.
+  Paint result;
+  result.SetAntiAlias(paint.IsAntiAlias());
+  result.SetColorFilter(paint.GetColorFilter());
+  result.SetBlendMode(paint.GetBlendMode());
+  // Layer canvases share their parent's transform.
+  auto* target = parent_canvas_ ? parent_canvas_ : this;
   if (mask_filter) {
-    MaskFilterOnFilter(this, bitmap, filter_bounds, work_paint,
+    result.SetImageFilter(paint.GetImageFilter());
+    MaskFilterOnFilter(target, bitmap, filter_bounds, result,
                        mask_filter.get());
   } else {
-    image_filter->OnFilter(this, bitmap, filter_bounds, bounds, work_paint);
+    image_filter->OnFilter(target, bitmap, filter_bounds, result);
   }
+}
+
+void SWCanvas::HandleFilter(const Path& path, const Paint& paint) {
+  DrawFiltered(ComputeBoundsIfStroke(path.GetBounds(), paint), paint,
+               [&](SWCanvas& canvas, const Paint& source) {
+                 canvas.DrawPath(path, source);
+               });
 }
 
 void SWCanvas::HandleFilter(uint32_t count, const GlyphID* glyphs,
                             const float* position_x, const float* position_y,
                             const Font& font, const Paint& paint) {
-  Paint work_paint = paint;
-  work_paint.SetMaskFilter(nullptr);
-  work_paint.SetImageFilter(nullptr);
-
-  auto mask_filter = paint.GetMaskFilter();
-  auto image_filter = As_IFB(paint.GetImageFilter().get());
-  auto bounds = TextBlob::ComputeBounds(count, glyphs, position_x, position_y,
-                                        font, paint);
-  Rect filter_bounds;
-  if (mask_filter) {
-    filter_bounds = ImageFilterBase::ApproximateFilteredBounds(
-        bounds, mask_filter->GetBlurRadius(), mask_filter->GetBlurRadius());
-  } else {
-    filter_bounds = ImageFilterBase::ApproximateFilteredBounds(
-        image_filter->ComputeFastBounds(bounds), 0, 0);
+  std::vector<Rect> glyph_bounds(count);
+  font.GetWidthsBounds(glyphs, count, nullptr, glyph_bounds.data(), paint);
+  Rect bounds = Rect::MakeEmpty();
+  for (uint32_t i = 0; i < count; ++i) {
+    bounds.Join(glyph_bounds[i].MakeOffset(position_x[i], position_y[i]));
   }
-
-  Bitmap bitmap(bounds.Width(), bounds.Height(), AlphaType::kPremul_AlphaType);
-  bitmap.GetPixmap()->SetColorInfo(AlphaType::kPremul_AlphaType,
-                                   ColorType::kRGBA,
-                                   bitmap_->GetPixmap()->GetColorSpace());
-
-  auto temp_canvas = Canvas::MakeSoftwareCanvas(&bitmap);
-  temp_canvas->Translate(-bounds.Left(), -bounds.Top());
-  static_cast<SWCanvas*>(temp_canvas.get())
-      ->DrawGlyphsInternal(count, glyphs, position_x, position_y, font,
-                           work_paint);
-
-  if (mask_filter) {
-    ImageFilterBase::BlurBitmapToCanvas(this, bitmap, filter_bounds, work_paint,
-                                        mask_filter->GetBlurRadius(),
-                                        mask_filter->GetBlurRadius());
-  } else {
-    image_filter->OnFilter(this, bitmap, filter_bounds, bounds, work_paint);
-  }
+  DrawFiltered(ComputeBoundsIfStroke(bounds, paint), paint,
+               [&](SWCanvas& canvas, const Paint& source) {
+                 canvas.DrawGlyphsInternal(count, glyphs, position_x,
+                                           position_y, font, source);
+               });
 }
 
 SWCanvas::LayerState* SWCanvas::PeekLayerStack() {
