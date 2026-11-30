@@ -150,8 +150,9 @@ RLE `Span{x,y,len,cover}`,消费端 `BrushH` 又解压回稠密 `pm_colors[]` �
   fetch→blend、删加速态 BrushH)|
   unit + 软件 golden(`--backend=software`,已全绿)+ 分段/逐次绘制基准 |
 | M3 验收 ✅(2026-11-26 功能对齐完成,CI 部分推迟) | CPU golden 通道(DisplayList→PNG diff);与 GPU/SwiftShader ±1~2/255 交叉容差 | test-runner 增加 CPU 后端。**实际落地**:test-runner `--backend=software` + 软件 golden 全量 310 case **167 过 / 0 败 / 143 跳**(skip 均为已登记的 GPU 管线专属),allowlist 115 全绿;渲染器真修复 10 处(leading kDifference、DropShadow 三连、SaveLayer 空间、blend filter resolve、premul 插值域、嵌套 image filter CPU 执行、各向异性 blur、设备对齐 layer);±1~2 已知差异族全部量化登记。**交叉容差设施与 Linux SwiftShader CI job 推迟到 PR 阶段**(不提 PR 时 CI 不会跑,见 M3-0 记录的豁免清单) | test-runner 增加 CPU 后端 ✅ |
-| M4 扩展 | DisplayList band 并行(立即模式并行的三路径取舍与路径 B
-  准入判定见下方「M4 前置讨论」)、AVX-512 评估、mipmap。**mipmap 现状
+| M4 主体 ✅(2026-11-30,AVX-512/mipmap 延后) | SWContext 进程级配置载体 ✅ → 单 draw
+  blend-band 并行 ✅(2.8-8.8×,扫描-band 三方案否决后切分点上移)→ **DisplayList 重入批并行 ✅**
+  (capture-task + 行带重放,详见下方「M4 阶段结论」)。AVX-512 评估、mipmap 延后。**mipmap 现状
   (2026-11-24 摸底):两侧均未端到端实现——GPU 采样器描述符已传
   MipmapMode(gpu_sampler.cc)但 `FindOrCreateTexture` 构造 TextureImpl
   恒 `mipmapped_=false`,`UploadTextureImage` 永远单 level,
@@ -1278,6 +1279,59 @@ rows)/文字 run/cull_rect 重载/门卫(开关/单线程/聚合面积不足);
 验证:unit 1303+3skip;software golden-shape 115/115 × 双态
 (`ParallelEnabled` 翻转重建各跑一遍)+ golden-text 双态;TSAN
 (SWDisplayListBatch+SWBandParallel+SWCanvas)零报告;format/cpplint 过。
+
+### M4 阶段结论(2026-11-30,跨切片汇总)
+
+**已落地**(commits caef5491 → 5d820d23,均 push dev):
+
+1. **`SWContext` 进程级配置载体**:accel/parallel 开关、线程数、
+   `MinParallelDrawArea` 全部运行期原子 setter,唯一入口 `Get()`;
+2. **单 draw blend-band 并行**(路径 B):扫描串行、spans 像素均衡切分
+   后 fork-join blend;大 draw 2.8-8.8×,曲线(Tiger 类)同等受益,
+   线程曲线近线性至 ~8 线程后撞内存带宽墙;
+3. **DisplayList 重入批并行**(路径 A 执行器):capture-task + 行带
+   重放,顺序由构造保证,glyph mask 进批,聚合准入复用同一配置。
+
+**三路径最终处置**:
+- 路径 A(DisplayList 回放级)——以 capture-task + 行带重放落地,非
+  录制侧改造;既有 `dl->Draw` 调用方(含 C ABI)经 scope 通知透明受益;
+- 路径 B(单 draw)——blend-band 落地,且成为超大 draw 的自动通道
+  (捕获免除后大 draw 仍走自己的 fork-join);
+- 路径 C(进程级并发)——维持原决策:SSR 吞吐主答案,零新增机制。
+
+**架构级结论**(跨切片成立,后续切片引用):
+- **扫描不并行、blend 才是可并行阶段**:scan ~1ns/px,blend 是内存
+  带宽墙主体(~82ns/px 量级);扫描-band 并行的 quad 段协议三方案
+  否决记录维持有效——WalkEdges 的 next_y 链/段改写/收集窗口是耦合
+  系统,任何「脱钩」都撕开缝;要并行扫描需重构级设计(chop 放边
+  构建期,如 Skia blitter banding),登记为长期课题;
+- **行带重放 = GPU tile 模型的 CPU 等价**:worker 认领行带、按 op 序
+  重放带内任务,重叠 draw 同带同 worker 按序混合→顺序构造保证,
+  无 overlap 检查/回放内 flush 边界;与桌面 GPU 的「空间任意并行、
+  写碰撞点(ROP)保序」和移动 TBDR 的「binning + tile 内有序重放」
+  同构;
+- **并行收益 = 帧内 blend 份额 × 并行效率**:每 op 固定成本(逐 op
+  回放派发、path 构建、atlas 查找、scan)是海量微小 draw 的串行地板;
+  合成微基准(小 rect/16px 文字)实测 ~1.0-1.1×,真实 UI 帧(24px+
+  文字、图标、卡片)blend 份额更高,收益待真实内容实测;
+- **位一致验证纪律 + 其盲区**:三方对比(立即/串行/并行)0 容差 +
+  golden 双态是基本盘;但单测场景的状态跨 op 不变,**跨 op 状态依赖
+  的 bug(CurrentTransform 折叠进 descriptor 的矩阵)只能靠 golden
+  的多变内容抓出**——新增并行机制必须同时过 golden 双态;
+- **共享静态的原子引用计数在多线程热路径上是争用源**(sRGB 单例的
+  shared_ptr 拷贝,实测 16 线程比串行慢 8×)——热路径逐切片调用
+  color-space 机制的东西必须在调度侧解析一次。
+
+**剩余候选(优先级序)**:
+1. **mipmap**(最优先,完全正交、无顺序语义问题,现状摸底见顶部
+   M4 行:两侧均未端到端实现,落地须 GPU/CPU 同步);
+2. **AVX-512 评估 + AVX2 独立 TU**(M1b 宽度泛化已留好缝,x86 主
+   平台的直接收益);
+3. **扫描级并行**(长期,需边构建期 chop 的重构,海量微小 draw 的
+   串行地板在那里);
+4. M3 推迟项(交叉容差 CI、Linux SwiftShader job)与 C API CPU
+   surface 分支维持登记不变。
+
 
 ## 7. 性能预期(机制推算,待 M1 实测校准)
 
