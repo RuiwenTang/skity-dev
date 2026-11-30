@@ -1331,9 +1331,15 @@ rows)/文字 run/cull_rect 重载/门卫(开关/单线程/聚合面积不足);
   shared_ptr 拷贝,实测 16 线程比串行慢 8×)——热路径逐切片调用
   color-space 机制的东西必须在调度侧解析一次。
 
-**剩余候选(优先级序)**:
-1. **mipmap**(最优先,完全正交、无顺序语义问题,现状摸底见顶部
-   M4 行:两侧均未端到端实现,落地须 GPU/CPU 同步);
+**剩余候选(优先级序,2026-11-30 调整)**:
+1. **sweep/conical 渐变 LUT 补齐**(提前到最优先):M1b 只覆盖
+   linear/radial,`MakeGradientColorBrush` 加速门与 kernel `type` 均
+   只有两态,sweep/conical 走标量 legacy 回退(逐像素 atan2/conical
+   判别式 + 完整 stop 链);
+2. **mipmap**(次优先;职责划分已定案并记录于顶部 M4 行:生成开关=
+   `TextureDescriptor.mipmapped` 资源属性、filter=绘制 SamplingOptions、
+   内部 pixmap 上传不接;GPU 生成链与防呆守卫已写好,剩用户 Image
+   opt-in 参数 + TextureKey 维度 + CPU 链路,两侧可独立落地);
 2. **AVX-512 评估 + AVX2 独立 TU**(M1b 宽度泛化已留好缝,x86 主
    平台的直接收益);
 3. **扫描级并行**(长期,需边构建期 chop 的重构,海量微小 draw 的
