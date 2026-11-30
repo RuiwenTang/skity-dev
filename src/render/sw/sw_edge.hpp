@@ -45,16 +45,24 @@ struct SWEdge {
       x = x + dx;
       y = dst_y;
     } else if (y != dst_y) {
-      x = upper_x + SWFixedMul(dx, y - upper_y);
+      // Interpolate against the TARGET row (the legacy formula used the
+      // stale y, leaving x one-or-more rows behind; the serial scan never
+      // noticed because its init never jumps rows, but a band worker's
+      // init does).
+      x = upper_x + SWFixedMul(dx, dst_y - upper_y);
       y = dst_y;
     }
   }
 
   // The value of y_shift here may be 0, 1 or 2, which means that y increases
-  // by 1, 1/2 or 1/4 respectively.
+  // by 1, 1/2 or 1/4 respectively. The x is recomputed from (upper_x,
+  // upper_y) instead of accumulated relatively: each step is then a pure
+  // function of the edge's build-time state and the target row, which is
+  // what makes a band worker's replay (CloneEdgeChoppedTo) bit-identical to
+  // the serial scan.
   inline void GoY(SWFixed dst_y, int y_shift) {
     y = dst_y;
-    x += dx >> y_shift;
+    x = upper_x + SWFixedMul(dx, y - upper_y);
   }
 
   bool SetLine(const Point& p0, const Point& p1);
@@ -91,6 +99,16 @@ class SWEdgeBuilder {
 
   std::vector<std::unique_ptr<SWEdge>> edges_;
 };
+
+// Deep-copies src and cuts its upper part off at fixed-point row y, so a
+// band worker can scan the copy from y as if the edge had started there.
+// Lines resume at the exact linear interpolation (the same formula WalkEdges'
+// absolute GoY uses); quads replay their forward-difference segments exactly
+// like the serial scan steps them (UpdateQuad while lower_y <= y), then the
+// remaining segment state is left for WalkEdges' own GoY to advance. The
+// copy's upper_y is clamped to y so sorting and insert_new_edges treat it as
+// pending at the band top.
+std::unique_ptr<SWEdge> CloneEdgeChoppedTo(const SWEdge* src, SWFixed y);
 
 }  // namespace skity
 

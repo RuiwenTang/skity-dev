@@ -7,7 +7,11 @@
 
 #include <glm/gtc/matrix_transform.hpp>
 #include <memory>
+#include <skity/effect/shader.hpp>
 #include <skity/graphic/bitmap.hpp>
+#include <skity/graphic/sampling_options.hpp>
+#include <skity/graphic/tile_mode.hpp>
+#include <skity/io/pixmap.hpp>
 #include <skity/render/canvas.hpp>
 #include <skity/render/sw_context.hpp>
 
@@ -40,6 +44,37 @@ class SWCanvas : public Canvas {
     State& operator=(State const&) = default;
 
     bool HasClip() const { return clip != nullptr; }
+  };
+
+  // Paint data fully resolved against the target (color spaces folded,
+  // gradient/image matrices computed, blend filter resolved): the pure-data
+  // front half of brush creation. Built once per draw on the drawing thread;
+  // band workers turn it into their own brush instances, whose only mutable
+  // state (the color row scratch, the per-thread gradient LUT) is
+  // instance/thread-local.
+  struct BrushDescriptor {
+    // Resolved color filter; brushes keep a raw pointer, so the descriptor
+    // must outlive every Brush() call (it does: it lives on the drawing
+    // thread's stack across the parallel join).
+    std::shared_ptr<ColorFilter> color_filter;
+    BlendMode blend = BlendMode::kSrcOver;
+    float alpha_f = 1.f;
+
+    bool is_gradient = false;
+    bool gradient_fallback = false;
+    Shader::GradientInfo gradient_info{};
+    Shader::GradientType gradient_type{};
+    Matrix device_to_local{};
+
+    bool is_image = false;
+    std::shared_ptr<Pixmap> pixmap;
+    Matrix points_to_unit{};
+    SamplingOptions sampling{};
+    TileMode x_tile = TileMode::kClamp;
+    TileMode y_tile = TileMode::kClamp;
+
+    // Solid (or gradient fallback) color, resolved into the target space.
+    Color4f color{};
   };
 
   struct LayerState {
@@ -115,9 +150,28 @@ class SWCanvas : public Canvas {
   }
 
  private:
-  std::unique_ptr<SWSpanBrush> GenerateBrush(std::vector<Span> const& spans,
-                                             skity::Paint const& paint,
-                                             bool stroke, Rect const& bounds);
+  // Rasterizes path and blends the result, serially or as parallel bands
+  // (the M4 single-draw band executor). Bands are only taken when the
+  // parallel switch is on, more than one thread is configured, and the
+  // bounds-clip intersection is at least SWContext::MinParallelDrawArea().
+  void RasterAndBlend(Path const& path, Matrix const& transform,
+                      Rect const& clip_bounds, Paint const& paint, bool stroke);
+
+  BrushDescriptor MakeBrushDescriptor(Paint const& paint, bool stroke,
+                                      Rect const& bounds);
+
+  // Worker-safe: pure construction from the resolved descriptor plus a
+  // per-band span view.
+  std::unique_ptr<SWSpanBrush> CreateBrushFromDescriptor(
+      const BrushDescriptor& descriptor, std::vector<Span> const& spans,
+      Rect const& bounds);
+
+  // Worker-safe band blending: clip composition (per-row over const clip
+  // data), the solid fast path, and the brush. Bands own disjoint device
+  // rows; descriptor/paint/clip are read-only.
+  void BlendBandSpans(std::vector<Span> const& raw_spans,
+                      const BrushDescriptor& descriptor, Paint const& paint,
+                      bool stroke, Rect const& bounds);
 
   State* CurrentState() { return &state_stack_.back(); }
 

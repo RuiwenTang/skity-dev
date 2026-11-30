@@ -531,3 +531,94 @@ static void BM_SWDrawGradientMultiplyLegacy(benchmark::State& state) {
 }
 BENCHMARK(BM_SWDrawGradientMultiplyLegacy)->Unit(benchmark::kMicrosecond);
 #endif
+
+// ---------------------------------------------------------------------------
+// M4 band parallelism calibration
+// ---------------------------------------------------------------------------
+
+// Scopes one arm of the band-parallelism switch; parallel state and thread
+// budget are restored on exit.
+class ParallelToggle {
+ public:
+  explicit ParallelToggle(bool enabled) {
+    previous_ = skity::SWContext::Get()->ParallelEnabled();
+    previous_threads_ = skity::SWContext::Get()->ThreadCount();
+    previous_area_ = skity::SWContext::Get()->MinParallelDrawArea();
+    skity::SWContext::Get()->SetParallelEnabled(enabled);
+    // A fixed admission area so the sweep measures the executor, not the
+    // caller's threshold tuning.
+    skity::SWContext::Get()->SetMinParallelDrawArea(4096);
+  }
+  ~ParallelToggle() {
+    skity::SWContext::Get()->SetParallelEnabled(previous_);
+    skity::SWContext::Get()->SetThreadCount(previous_threads_);
+    skity::SWContext::Get()->SetMinParallelDrawArea(previous_area_);
+  }
+
+ private:
+  bool previous_ = false;
+  uint32_t previous_threads_ = 0;
+  uint32_t previous_area_ = 0;
+};
+
+namespace {
+
+void MakeSweepTriangle(skity::Path* path, float side) {
+  path->MoveTo(side * 0.05f, side * 0.95f);
+  path->LineTo(side * 0.95f, side * 0.93f);
+  path->LineTo(side * 0.45f, side * 0.05f);
+  path->Close();
+}
+
+// One antialiased solid triangle covering ~ the full side x side surface:
+// long straight edges crossing every band boundary, no shader (the solid
+// kernel consumes spans per row), the canonical admission shape.
+void RunBandSweep(benchmark::State& state, bool parallel) {
+  const int side = static_cast<int>(state.range(0));
+  skity::Bitmap bitmap(side, side, skity::AlphaType::kPremul_AlphaType);
+  auto canvas = skity::Canvas::MakeSoftwareCanvas(&bitmap);
+  skity::Path path;
+  MakeSweepTriangle(&path, static_cast<float>(side));
+  skity::Paint paint;
+  paint.SetAntiAlias(true);
+  paint.SetColor(skity::ColorSetARGB(220, 200, 40, 90));
+
+  ParallelToggle toggle(parallel);
+  for (auto _ : state) {
+    canvas->DrawPath(path, paint);
+    benchmark::ClobberMemory();
+  }
+  long painted = 0;
+  for (uint32_t y = 0; y < bitmap.Height(); y++)
+    for (uint32_t x = 0; x < bitmap.Width(); x++)
+      if (bitmap.GetPixel(x, y) != 0) painted++;
+  state.SetLabel((parallel ? "band-parallel " : "serial ") +
+                 std::to_string(painted));
+}
+
+void BM_SWBandSweepSerial(benchmark::State& state) {
+  RunBandSweep(state, false);
+}
+
+void BM_SWBandSweepParallel(benchmark::State& state) {
+  RunBandSweep(state, true);
+}
+
+}  // namespace
+
+BENCHMARK(BM_SWBandSweepSerial)
+    ->Unit(benchmark::kMicrosecond)
+    ->Arg(64)
+    ->Arg(128)
+    ->Arg(256)
+    ->Arg(512)
+    ->Arg(1024)
+    ->Arg(1920);
+BENCHMARK(BM_SWBandSweepParallel)
+    ->Unit(benchmark::kMicrosecond)
+    ->Arg(64)
+    ->Arg(128)
+    ->Arg(256)
+    ->Arg(512)
+    ->Arg(1024)
+    ->Arg(1920);

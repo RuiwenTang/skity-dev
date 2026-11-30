@@ -993,6 +993,67 @@ band 过滤/调度/interleave),立即模式每 draw 即执行、无全局视野,
   不可错并行——错并行在小 draw 密集场景是净亏损),校准结论更新
   MinParallelDrawArea 的默认值。
 
+### M4 第一切片落地(2026-11-30,单 draw band 并行)
+
+**交付**:`SWThreadPool`(进程级 fork-join 池,惰性 worker,主线程认领
+job 0 参与,mutex+cv barrier;static 单例故意 leak 防 joinable-thread
+析构 terminate)/ `SWRaster::PrepareEdges+PartitionBands+ScanBand` 拆分
+(边表构建排序一次,整数 band 边界分区,跨界边 clone,每 band 独立
+CoverageRowBuffer+WalkEdges)/ `SWCanvas::RasterAndBlend`(两级门卫:
+`ParallelEnabled && ThreadCount>1 && bounds∩clip 面积 ≥
+MinParallelDrawArea`;band 数 = min(ThreadCount, 高度/64+1))/
+`BrushDescriptor`(paint 解析与 brush 构造两段化,worker 各自实例化
+brush,gradient LUT 每 worker 首次 Brush 时 thread_local Acquire——
+契约天然满足)/ 校准基准 `BM_SWBandSweep`(64²→1920²,两臂 + painted
+自检)。**`ParallelEnabled` 默认 false**(全部既有行为零变化;全量验证
+后单独 commit 切 true)。
+
+**位一致的五个连环坑(全部实测定位,高价值)**:
+1. **quad 的 `lower_y` 是当前段的终点**(随 UpdateQuad 推进),不是
+   quad 总范围——分区判定用 `q_last_y`(否则 quad 后半丢失,整块
+   内容消失);
+2. **边 clone 拷贝了旧表的 prev/next**:band 链表必须**完整重链中间
+   节点**(只接 head/tail 哨兵会让扫描沿旧指针游走进别的 band 的边
+   对象——TSAN 一发定位);
+3. **`GoY(dst)` 的 x 公式用旧 y**(AOSP 抄写级 bug):串行中该分支
+   dead(start_y = 最小 upper,init 不跳行)从未暴露;band init 从
+   band_top 跳行触发 x 落后 → 边界行覆盖错位。改用 dst_y(串行
+   零影响);
+4. **`GoY(dst, y_shift)` 相对累积(`x += dx>>shift`)改绝对式**
+   (`x = upper_x + SWFixedMul(dx, dst-upper_y)`,int64 中间值):
+   每跳成为边构建态的纯函数——band clone(保留原始 upper 基准)与
+   串行同式 → 位一致基石。**两次定点 Mul 之和不等于一次 Mul**
+   (分配律不精确),所以 clone 不可重设 upper_x/upper_y,只能保留
+   原始值作推进基准;串行 golden **零重录**(单跳内两式数学相等,
+   累积差 ≤1 LSB 被既有容差吸收);
+5. **相交扰动的 sub-scan 相位不跨 band**:`check_intersection` 在行
+   尾种下的 1/4 行强制细分(next_next_y)是扫描历史——band 重启后
+   init 尾部**重放活跃集的 check_intersection**(同条件同状态,精确
+   复刻;对串行幂等)。漏掉它 = fuzz 自交多边形在 band 前部若干行
+   ±1~55 的覆盖差。
+排序键:band 列表按 (eff_upper = max(upper, band_top), x_at_eff, dx)
+分发时排序(复用 SortEdges 比较器形态);band 0 = 原表前缀,与串行
+逐位同源。
+
+**quad 暂不并行(第二切片)**:`KeepContinuous` 把段端点拉到扫描位置
+(段-扫描对齐是 WalkEdges 协议的一部分,删掉它 505 断言必炸),段
+状态因此路径依赖、band 不可重放——含 quad 边的 draw 在
+PartitionBands 内直接回退串行(输出零变化)。数学 chop 也不解决
+(串行的段边界被 KeepContinuous 重塑,理论切点与之不同)。
+
+**性能(arm64 16 线程,AA solid 大三角,手测 wall)**:128² 1.29×、
+256² 2.16×、512² 4.08×、1024² 6.77×、1920² **7.08×**(112ms→
+15.9ms);64² 不并行(n=1,kMinBandRows=64)——**盈亏平衡 < 128²**,
+`MinParallelDrawArea` 默认 4096 合理偏保守。**benchmark 教训**:
+google benchmark 多线程下第二列时间(items_per_second 的依据)不是
+wall——第一列才是;已去掉 SetItemsProcessed,Label 带 painted 自检。
+
+**验证**:位一致矩阵(solid/gradient/AA × 三角/星形/quad 回退 ×
+2/3/8 线程,容差 0)+ 40 轮随机多边形 fuzz 位一致 + 门卫测试;
+unit 1295/1295;golden 双跑(ParallelEnabled 两态)**各 115/115 零
+差异** + golden-text 2/2 + 全量 310 = 167 过;TSAN 零竞争;cpplint/
+clang-format 通过。
+
 **配置载体定稿(2026-11-26,并行化前置)**:SWCanvas 目前零配置入口
 (`MakeSoftwareCanvas(Bitmap*)`),accel 开关是进程级原子变量——引入
 `SWContextOptions`(纯配置 POD,先例 = blend2d `BLContextCreateInfo` /

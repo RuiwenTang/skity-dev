@@ -31,6 +31,7 @@
 #include "src/render/sw/sw_raster.hpp"
 #include "src/render/sw/sw_span_brush.hpp"
 #include "src/render/sw/sw_stack_blur.hpp"
+#include "src/render/sw/sw_thread_pool.hpp"
 #include "src/render/text/glyph_position.hpp"
 #include "src/text/scaler_context_cache.hpp"
 #include "src/tracing.hpp"
@@ -262,7 +263,80 @@ void SWCanvas::DoBrush(const SWRaster& raster, const Paint& paint,
   }
 #endif
 
-  auto brush = GenerateBrush(*spans, paint, stroke, raster.GetBounds());
+  auto descriptor = MakeBrushDescriptor(paint, stroke, raster.GetBounds());
+  auto brush =
+      CreateBrushFromDescriptor(descriptor, *spans, raster.GetBounds());
+  brush->Brush();
+}
+
+void SWCanvas::RasterAndBlend(Path const& path, Matrix const& transform,
+                              Rect const& clip_bounds, Paint const& paint,
+                              bool stroke) {
+  SWRaster raster;
+  raster.PrepareEdges(path, transform, clip_bounds);
+
+  uint32_t workers = context_->ThreadCount();
+  bool worth_parallel = context_->ParallelEnabled() && workers > 1;
+  if (worth_parallel) {
+    // Admission gate: the bounds-clip intersection is the conservative
+    // upper bound of this draw's covered area. Only draws whose serial
+    // cost clearly dominates the fixed dispatch cost go parallel; the
+    // threshold lives in SWContext so deployments can tune it.
+    Rect area = raster.GetBounds();
+    if (area.Intersect(clip_bounds)) {
+      double covered = static_cast<double>(area.Width()) *
+                       static_cast<double>(area.Height());
+      worth_parallel =
+          covered >= static_cast<double>(context_->MinParallelDrawArea());
+    } else {
+      worth_parallel = false;
+    }
+  }
+
+  if (worth_parallel) {
+    uint32_t bands = raster.PartitionBands(workers);
+    if (bands > 1) {
+      auto descriptor = MakeBrushDescriptor(paint, stroke, raster.GetBounds());
+      SWThreadPool::Get()->RunJobs(
+          bands, workers,
+          [this, &raster, &descriptor, &paint, stroke](uint32_t index) {
+            raster.ScanBand(index);
+            BlendBandSpans(raster.BandSpans(index), descriptor, paint, stroke,
+                           raster.GetBounds());
+          });
+      return;
+    }
+  }
+
+  raster.FinishSpans();
+  DoBrush(raster, paint, stroke);
+}
+
+void SWCanvas::BlendBandSpans(std::vector<Span> const& raw_spans,
+                              const BrushDescriptor& descriptor,
+                              Paint const& paint, bool stroke,
+                              Rect const& bounds) {
+  std::vector<Span> clipped;
+  std::vector<Span> const* spans = nullptr;
+  if (const auto& clip = state_stack_.back().clip) {
+    // Per-row composition over the const run-encoded clip: bands touch
+    // disjoint rows, so this is lock-free.
+    clipped = ClipSpans(*clip, raw_spans);
+    if (clipped.empty()) {
+      return;
+    }
+    spans = &clipped;
+  } else {
+    spans = &raw_spans;
+  }
+
+#ifdef SKITY_SW_ACCEL
+  if (TryAccelerateSolidFill(*spans, paint, stroke, bitmap_, context_)) {
+    return;
+  }
+#endif
+
+  auto brush = CreateBrushFromDescriptor(descriptor, *spans, bounds);
   brush->Brush();
 }
 
@@ -284,17 +358,15 @@ void SWCanvas::OnDrawPath(const Path& path, const Paint& paint) {
   bool need_stroke = paint.GetStyle() != Paint::kFill_Style;
 
   auto draw_fill = [&]() {
-    SWRaster raster;
-
     Path temp;
     if (paint.GetPathEffect() &&
         paint.GetPathEffect()->FilterPath(&temp, path, false, paint)) {
-      raster.RastePath(temp, CurrentTransform(), GetScanClipBounds());
+      RasterAndBlend(temp, CurrentTransform(), GetScanClipBounds(), paint,
+                     false);
     } else {
-      raster.RastePath(path, CurrentTransform(), GetScanClipBounds());
+      RasterAndBlend(path, CurrentTransform(), GetScanClipBounds(), paint,
+                     false);
     }
-
-    DoBrush(raster, paint, false);
   };
 
   auto draw_stroke = [&]() {
@@ -312,10 +384,8 @@ void SWCanvas::OnDrawPath(const Path& path, const Paint& paint) {
       stroke.StrokePath(quad, &outline);
     }
 
-    SWRaster raster;
-    raster.RastePath(outline, CurrentTransform(), GetScanClipBounds());
-
-    DoBrush(raster, paint, true);
+    RasterAndBlend(outline, CurrentTransform(), GetScanClipBounds(), paint,
+                   true);
   };
 
   DrawFillStrokeInPaintOrder(paint.GetStyle(), need_fill, need_stroke,
@@ -783,116 +853,148 @@ uint32_t SWCanvas::OnGetWidth() const { return bitmap_->Width(); }
 
 uint32_t SWCanvas::OnGetHeight() const { return bitmap_->Height(); }
 
-std::unique_ptr<SWSpanBrush> SWCanvas::GenerateBrush(
-    std::vector<Span> const& spans, skity::Paint const& paint, bool stroke,
-    Rect const& bounds) {
-  // Brushes keep a raw ColorFilter*; the resolved filter outlives the call
-  // through this member (brushes are consumed synchronously).
-  resolved_color_filter_ = ResolveColorFilterForTarget(
+SWCanvas::BrushDescriptor SWCanvas::MakeBrushDescriptor(Paint const& paint,
+                                                        bool stroke,
+                                                        Rect const& bounds) {
+  BrushDescriptor d;
+  d.blend = paint.GetBlendMode();
+  d.alpha_f = paint.GetAlphaF();
+  d.color_filter = ResolveColorFilterForTarget(
       paint.GetColorFilter(), bitmap_->GetPixmap()->GetColorSpace());
-  auto color_filter = resolved_color_filter_;
   auto shader = paint.GetShader();
-  if (shader) {
-    const auto* image_ptr = paint.GetShader()->AsImage();
-    Shader::GradientInfo info{};
-    Shader::GradientType type = shader->AsGradient(&info);
+  if (!shader) {
+    // Recorded paint colors resolve into the target (bitmap) color space at
+    // draw time, mirroring the GPU geometry uniform resolution. The per-slot
+    // getters resolve each color with its OWN recorded space: a stroke pass
+    // of a stroke-and-fill paint must not resolve through the fill color's
+    // space.
+    const auto& bitmap_space = bitmap_->GetPixmap()->GetColorSpace();
+    d.color = stroke ? paint.GetStrokeColor(bitmap_space)
+                     : paint.GetFillColor(bitmap_space);
+    return d;
+  }
 
-    // Gradient stops resolve from their declared space (all stops share
-    // one, default sRGB) into the target (bitmap) color space, so
-    // interpolation happens in the space the surface encodes.
-    {
-      ColorTransformSteps stop_steps = ColorTransformSteps::Resolve(
-          info.color_space, bitmap_->GetPixmap()->GetColorSpace());
-      if (!stop_steps.IsNoop()) {
-        for (auto& stop : info.colors) {
-          stop = stop_steps.Apply(stop);
-        }
-      }
-    }
+  const auto* image_ptr = shader->AsImage();
+  Shader::GradientInfo info{};
+  Shader::GradientType type = shader->AsGradient(&info);
 
-    // A non-zero interpolation flag premultiplies the resolved stops before
-    // interpolation (the GPU uploads premultiplied stops for that flag);
-    // the brushes then skip the trailing premultiply so both domains land
-    // on canonical premul outputs.
-    if (info.gradientFlags != 0) {
+  // Gradient stops resolve from their declared space (all stops share one,
+  // default sRGB) into the target (bitmap) color space, so interpolation
+  // happens in the space the surface encodes.
+  {
+    ColorTransformSteps stop_steps = ColorTransformSteps::Resolve(
+        info.color_space, bitmap_->GetPixmap()->GetColorSpace());
+    if (!stop_steps.IsNoop()) {
       for (auto& stop : info.colors) {
-        stop.r *= stop.a;
-        stop.g *= stop.a;
-        stop.b *= stop.a;
+        stop = stop_steps.Apply(stop);
       }
-    }
-
-    if (type == Shader::kLinear || type == Shader::kRadial ||
-        type == Shader::kConical || type == Shader::kSweep) {
-      Color4f fallback_color;
-      if (NeedsFallbackToSolidColor(type, info, fallback_color)) {
-        fallback_color.a *= paint.GetAlphaF();
-        return std::make_unique<SolidColorBrush>(
-            spans, bitmap_, color_filter.get(), paint.GetBlendMode(),
-            fallback_color);
-      }
-      Matrix device_to_local;
-      shader->GetLocalMatrix().Invert(&device_to_local);
-
-      if (IsDrawingLayer()) {
-        device_to_local =
-            device_to_local *
-            Matrix::Scale(1.0f / bounds.Width(), 1.0f / bounds.Height()) *
-            Matrix::Translate(-bounds.Left(), -bounds.Top());
-      } else {
-        Matrix layer_to_local;
-        CurrentTransform().Invert(&layer_to_local);
-        device_to_local = device_to_local * layer_to_local;
-      }
-
-      return GradientColorBrush::MakeGradientColorBrush(
-          spans, bitmap_, color_filter.get(), paint.GetBlendMode(), info, type,
-          device_to_local);
-    } else if (image_ptr) {
-      const auto& image = *image_ptr;
-      assert(image->GetPixmap());
-      auto pixmap_shader =
-          std::static_pointer_cast<PixmapShader>(paint.GetShader());
-
-      auto pixmap = *(image->GetPixmap());
-
-      uint32_t img_width = pixmap->Width();
-      uint32_t img_height = pixmap->Height();
-
-      Matrix inverse;
-      shader->GetLocalMatrix().Invert(&inverse);
-
-      Matrix matrix =
-          Matrix::Scale(1.f / img_width, 1.f / img_height) * inverse;
-
-      if (IsDrawingLayer()) {
-        matrix = matrix *
-                 Matrix::Scale(1.0f / bounds.Width(), 1.0f / bounds.Height()) *
-                 Matrix::Translate(-bounds.Left(), -bounds.Top());
-      } else {
-        Matrix layer_to_local;
-        CurrentTransform().Invert(&layer_to_local);
-        matrix = matrix * layer_to_local;
-      }
-
-      return std::make_unique<PixmapBrush>(
-          spans, bitmap_, color_filter.get(), paint.GetBlendMode(),
-          paint.GetAlphaF(), std::move(pixmap), matrix,
-          *pixmap_shader->GetSamplingOptions(), pixmap_shader->GetXTileMode(),
-          pixmap_shader->GetYTileMode(), bitmap_->GetPixmap()->GetColorSpace());
     }
   }
 
-  // Recorded paint colors resolve into the target (bitmap) color space at
-  // draw time, mirroring the GPU geometry uniform resolution. The per-slot
-  // getters resolve each color with its OWN recorded space: a stroke pass of
-  // a stroke-and-fill paint must not resolve through the fill color's space.
-  const auto& bitmap_space = bitmap_->GetPixmap()->GetColorSpace();
-  Color4f color = stroke ? paint.GetStrokeColor(bitmap_space)
-                         : paint.GetFillColor(bitmap_space);
+  // A non-zero interpolation flag premultiplies the resolved stops before
+  // interpolation (the GPU uploads premultiplied stops for that flag); the
+  // brushes then skip the trailing premultiply so both domains land on
+  // canonical premul outputs.
+  if (info.gradientFlags != 0) {
+    for (auto& stop : info.colors) {
+      stop.r *= stop.a;
+      stop.g *= stop.a;
+      stop.b *= stop.a;
+    }
+  }
 
-  return std::make_unique<SolidColorBrush>(spans, bitmap_, color_filter.get(),
-                                           paint.GetBlendMode(), color);
+  if (type == Shader::kLinear || type == Shader::kRadial ||
+      type == Shader::kConical || type == Shader::kSweep) {
+    d.is_gradient = true;
+    d.gradient_info = info;
+    d.gradient_type = type;
+    if (NeedsFallbackToSolidColor(type, info, d.color)) {
+      d.gradient_fallback = true;
+      d.color.a *= paint.GetAlphaF();
+      return d;
+    }
+    Matrix shader_local_inverse;
+    shader->GetLocalMatrix().Invert(&shader_local_inverse);
+    d.device_to_local = shader_local_inverse;
+
+    if (IsDrawingLayer()) {
+      d.device_to_local =
+          d.device_to_local *
+          Matrix::Scale(1.0f / bounds.Width(), 1.0f / bounds.Height()) *
+          Matrix::Translate(-bounds.Left(), -bounds.Top());
+    } else {
+      Matrix layer_to_local;
+      CurrentTransform().Invert(&layer_to_local);
+      d.device_to_local = d.device_to_local * layer_to_local;
+    }
+    return d;
+  }
+
+  if (image_ptr) {
+    const auto& image = *image_ptr;
+    assert(image->GetPixmap());
+    auto pixmap_shader =
+        std::static_pointer_cast<PixmapShader>(paint.GetShader());
+
+    d.is_image = true;
+    d.pixmap = *(image->GetPixmap());
+    d.sampling = *pixmap_shader->GetSamplingOptions();
+    d.x_tile = pixmap_shader->GetXTileMode();
+    d.y_tile = pixmap_shader->GetYTileMode();
+
+    uint32_t img_width = d.pixmap->Width();
+    uint32_t img_height = d.pixmap->Height();
+
+    Matrix inverse;
+    shader->GetLocalMatrix().Invert(&inverse);
+    d.points_to_unit =
+        Matrix::Scale(1.f / img_width, 1.f / img_height) * inverse;
+
+    if (IsDrawingLayer()) {
+      d.points_to_unit =
+          d.points_to_unit *
+          Matrix::Scale(1.0f / bounds.Width(), 1.0f / bounds.Height()) *
+          Matrix::Translate(-bounds.Left(), -bounds.Top());
+    } else {
+      Matrix layer_to_local;
+      CurrentTransform().Invert(&layer_to_local);
+      d.points_to_unit = d.points_to_unit * layer_to_local;
+    }
+    return d;
+  }
+
+  // Unsupported shader kind: flat color through the solid brush (the legacy
+  // GenerateBrush fell through to the same place with the gradient base
+  // brush emitting transparent pixels only for unsupported types).
+  const auto& bitmap_space = bitmap_->GetPixmap()->GetColorSpace();
+  d.color = stroke ? paint.GetStrokeColor(bitmap_space)
+                   : paint.GetFillColor(bitmap_space);
+  return d;
+}
+
+std::unique_ptr<SWSpanBrush> SWCanvas::CreateBrushFromDescriptor(
+    const BrushDescriptor& descriptor, std::vector<Span> const& spans,
+    Rect const& bounds) {
+  ColorFilter* color_filter = descriptor.color_filter.get();
+  if (descriptor.is_gradient) {
+    if (descriptor.gradient_fallback) {
+      return std::make_unique<SolidColorBrush>(
+          spans, bitmap_, color_filter, descriptor.blend, descriptor.color);
+    }
+    return GradientColorBrush::MakeGradientColorBrush(
+        spans, bitmap_, color_filter, descriptor.blend,
+        descriptor.gradient_info, descriptor.gradient_type,
+        descriptor.device_to_local);
+  }
+  if (descriptor.is_image) {
+    return std::make_unique<PixmapBrush>(
+        spans, bitmap_, color_filter, descriptor.blend, descriptor.alpha_f,
+        descriptor.pixmap, descriptor.points_to_unit, descriptor.sampling,
+        descriptor.x_tile, descriptor.y_tile,
+        bitmap_->GetPixmap()->GetColorSpace());
+  }
+  return std::make_unique<SolidColorBrush>(spans, bitmap_, color_filter,
+                                           descriptor.blend, descriptor.color);
 }
 
 void SWCanvas::HandleFilter(Path const& path, Paint const& paint) {
