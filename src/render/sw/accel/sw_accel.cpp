@@ -854,6 +854,7 @@ bool ValidateGradients() {
     GradientParams lin{};
     lin.type = 0;
     lin.tile_mode = tile;
+    lin.global_alpha = 255;
     lin.m00 = 0.09f;
     lin.m01 = 0.013f;
     lin.m02 = -0.35f;
@@ -873,6 +874,7 @@ bool ValidateGradients() {
     GradientParams rad{};
     rad.type = 1;
     rad.tile_mode = tile;
+    rad.global_alpha = 255;
     rad.m00 = 0.075f;
     rad.m01 = 0.f;
     rad.m02 = -0.6f;
@@ -896,6 +898,10 @@ bool ValidateGradients() {
     GradientParams sw{};
     sw.type = 2;
     sw.tile_mode = tile;
+    // Paint-alpha fold: the opaque fixtures sweep tiles; every other tile
+    // pass runs the sweep fixture translucent (RoundMul against 128),
+    // mirroring the GPU's gradient_info.global_alpha uniform.
+    sw.global_alpha = tile % 2 == 0 ? 255 : 128;
     sw.m00 = 0.05f;
     sw.m01 = 0.011f;
     sw.m02 = -0.9f;
@@ -967,6 +973,7 @@ bool ValidateGradients() {
     for (GradientParams* cp :
          {&con_gen2, &con_gen0, &con_gen1, &con_rad, &con_strip}) {
       cp->tile_mode = tile;
+      cp->global_alpha = 255;
       cp->m00 = 0.04f;
       cp->m01 = 0.f;
       cp->m02 = -0.7f;
@@ -1059,8 +1066,14 @@ bool ValidateGradients() {
             // starts zeroed, so B = word + RoundMul(0, 255 - sa) = word and
             // the interpolation collapses to a per-channel MulDiv255Round
             // toward transparent. kSrc entries run at full coverage (the
-            // runtime gate).
+            // runtime gate). The paint alpha folds the color first, exactly
+            // like the kernel (never into the LUT bake).
             uint32_t expect = ReferenceGradientColor(*e.p, t);
+            if (e.p->global_alpha != 255) {
+              expect = PMColorMul(
+                  expect, ColorSetARGB(e.p->global_alpha, e.p->global_alpha,
+                                       e.p->global_alpha, e.p->global_alpha));
+            }
             if (cover != 255) {
               expect =
                   PMColorMul(expect, ColorSetARGB(cover, cover, cover, cover));

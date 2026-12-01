@@ -1349,7 +1349,7 @@ std::unique_ptr<SWSpanBrush> SWCanvas::CreateBrushFromDescriptor(
     return GradientColorBrush::MakeGradientColorBrush(
         spans, bitmap_, color_filter, descriptor.blend,
         descriptor.gradient_info, descriptor.gradient_type,
-        descriptor.device_to_local);
+        descriptor.device_to_local, descriptor.alpha_f);
   }
   if (descriptor.is_image) {
     return std::make_unique<PixmapBrush>(

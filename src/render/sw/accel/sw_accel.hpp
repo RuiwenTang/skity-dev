@@ -108,6 +108,13 @@ struct GradientParams {
   float m10, m11, m12;
   // skity::TileMode value (kClamp / kRepeat / kMirror / kDecal).
   int32_t tile_mode;
+  // Paint alpha (255 * paint.GetAlphaF(), the GPU's gradient_info.
+  // global_alpha uniform). The kernels fold it into the fetched LUT color
+  // with MulDiv255Round rounding, exactly like the scalar brush; it is
+  // NEVER baked into the LUT - the cache stays keyed on the stop table
+  // only, so animated alpha reuses one entry. Defaults to opaque so a
+  // zero-initialized params struct renders like the legacy brushes.
+  uint8_t global_alpha = 255;
 
   // Sweep (type 2): t = ((Atan2(-v, -u) * k1Over2Pi + 0.5f) + sweep_bias) *
   // sweep_scale, the scalar SweepGradientColorBrush expression order.
@@ -233,7 +240,9 @@ struct ImageParams {
   // Paint alpha (255 * paint.GetAlphaF(), the brush's global_alpha_). The
   // kernel folds it into the sampled color first and the raw span cover
   // second, each with MulDiv255Round - the scalar brush's sequential chain.
-  uint8_t global_alpha;
+  // Defaults to opaque so a zero-initialized params struct renders like the
+  // legacy brushes.
+  uint8_t global_alpha = 255;
 };
 
 // Returns true when FillImageSpans supports the blend mode (kSrc/kSrcOver).

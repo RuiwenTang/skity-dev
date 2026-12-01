@@ -1079,6 +1079,15 @@ static void GradientRunKernelT(uint8_t* HWY_RESTRICT dst,
     auto w16hi = hn::Add(
         c16hi,
         hn::BitCast(d16, hn::ShiftRight<8>(hn::BitCast(di16, scaled_hi))));
+    if (p.global_alpha != 255) {
+      // Paint alpha at the color level (the GPU's gradient_info.
+      // global_alpha uniform), the same MulDiv255Round fold the scalar
+      // brush applies - never baked into the LUT (the cache keys on the
+      // stop table only).
+      const auto ga16 = hn::Set(d16, static_cast<uint16_t>(p.global_alpha));
+      w16lo = RoundMul(w16lo, ga16);
+      w16hi = RoundMul(w16hi, ga16);
+    }
     auto word = hn::BitCast(u32, hn::Combine(d8, hn::TruncateTo(d8h, w16hi),
                                              hn::TruncateTo(d8h, w16lo)));
     word = hn::IfThenElse(hn::RebindMask(u32, zero_mask), hn::Zero(u32), word);

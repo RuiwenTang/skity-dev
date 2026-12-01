@@ -1508,6 +1508,36 @@ ShaderWriter 失配为 `WGX_SPIRV_BACKEND=OFF` 的既有环境缺口,HEAD 同样
 #3(BlendColorFilter premul 组合序)独立遗留;#615 标量 SIMD 回退路径
 候选不变;mipmap 定案不变。
 
+### 渐变 paint-alpha 跨端缺口闭环(2026-12-01)
+
+缺口 #3 复验:写入侧切片**顺带修好**——`ComposedImageFiltersKeepOrder
+AndLocalBounds` 直接通过(kSrcIn 链的 alpha 语义正是写入侧插值保证
+的),main 规格测试零禁用,缺口清单移除该项。
+
+顺藤摸出的真缺口:**渐变绘制丢弃 paint alpha**。GPU 的
+`gradient_info.global_alpha` uniform(`wgsl_gradient_fragment.cc` 四种
+渐变末尾统一 `color * global_alpha`,来自 `paint.GetAlphaF()`)会乘
+shader 色;SW 的 `GradientColorBrush` 基类硬编码 `global_alpha = 1.f`,
+工厂不收 alpha——`SetAlphaF(0.5)` 的渐变完全不透明(image 路径与退化
+fallback 都正确,唯独真渐变丢)。修复与 image 路径同构:
+
+- `MakeGradientColorBrush` + 渐变刷构造链(含 accel 的标量 fallback
+  twin)传入 `alpha_f`;标量侧走 `BrushH` 现成的颜色级折叠;
+- `GradientParams.global_alpha`(默认 255,零初始化结构体渲染为不透明,
+  `ImageParams` 同款加固);内核 LUT 插值取色后 `RoundMul` 折叠——
+  **不进 LUT 缓存键**(缓存仍只键于 stop 表,动画 alpha 复用同一
+  条目);
+- Validate:sweep 夹具隔 tile 跑 128 半透,gentry 参考链在 coverage
+  折叠前先乘 paint alpha。
+
+**规格测试**:`GradientPaintAlphaScalesLikeGPU`(shape 与 text 各一,
+accel≡scalar 逐像素 + 半透值断言)。**golden 零重录**:现存的
+渐变+alpha 用例(gradient.cc 退化 fallback 路径、text.cc 小字区域)
+要么不走真渐变路径要么差异在容差内,双套全绿。
+
+**验证**:unit 1361/1361;golden-shape 288 / golden-text 9;TSAN
+accel 套件干净;cpplint + clang-format 通过。
+
 ## 7. 性能预期(机制推算,待 M1 实测校准)
 
 > **校准状态(2026-11)**:以下为开工前的机制推算,现在有实测锚点了。

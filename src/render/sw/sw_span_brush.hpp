@@ -118,11 +118,12 @@ class GradientColorBrush : public SWSpanBrush {
   static std::unique_ptr<GradientColorBrush> MakeGradientColorBrush(
       std::vector<Span> const& spans, Bitmap* bitmap, ColorFilter* color_filter,
       BlendMode blend, Shader::GradientInfo info, Shader::GradientType type,
-      const Matrix& device_to_local);
+      const Matrix& device_to_local, float global_alpha);
 
   GradientColorBrush(std::vector<Span> const& spans, Bitmap* bitmap,
                      ColorFilter* color_filter, BlendMode blend,
-                     Shader::GradientInfo info, Shader::GradientType type);
+                     Shader::GradientInfo info, Shader::GradientType type,
+                     float global_alpha);
 
   ~GradientColorBrush() override = default;
 

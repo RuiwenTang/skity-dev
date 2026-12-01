@@ -12,6 +12,9 @@
 #include <skity/graphic/color.hpp>
 #include <skity/graphic/image.hpp>
 #include <skity/graphic/paint.hpp>
+#ifdef SKITY_SW_ACCEL
+#include "src/render/sw/accel/sw_accel.hpp"
+#endif
 #include <skity/io/data.hpp>
 #include <skity/render/canvas.hpp>
 #include <skity/text/font.hpp>
@@ -57,10 +60,9 @@ TEST(SWCanvas, DrawGlyphsWithZeroCountLeavesPixelsUnchanged) {
 // GTEST_SKIP: this pins main's #614 write-side paint-application semantics
 // (paint color filter kSrcIn over the filter result at write time). Our
 // pipeline applies the paint color filter inside the brush with a different
-// premul composition order - the kSrcIn red tint comes out transparent
-// black instead of red 64 (probed separately). Pending the write-side
-// coverage/paint-application rework; see the research doc's gap list.
-TEST(SWCanvas, DISABLED_ComposedImageFiltersKeepOrderAndLocalBounds) {
+// Regained with the write-side coverage rework: the kSrcIn red tint keeps
+// its 64 red and the paint order holds through the composed chain.
+TEST(SWCanvas, ComposedImageFiltersKeepOrderAndLocalBounds) {
   using namespace skity;
   Bitmap bitmap(40, 4, kPremul_AlphaType, ColorType::kBGRA);
   auto canvas = Canvas::MakeSoftwareCanvas(&bitmap);
@@ -85,6 +87,94 @@ TEST(SWCanvas, DISABLED_ComposedImageFiltersKeepOrderAndLocalBounds) {
   EXPECT_EQ(bitmap.GetPixel(18, 2), ColorSetARGB(64, 64, 0, 0));
   EXPECT_EQ(bitmap.GetPixel(23, 2), ColorSetARGB(64, 64, 0, 0));
   EXPECT_EQ(bitmap.GetPixel(24, 2), Color_GREEN);
+}
+
+// The paint alpha must scale gradient fills like the GPU does (its
+// gradient_info.global_alpha uniform multiplies the shader color): a
+// half-alpha red-to-green gradient over an opaque blue background blends
+// SrcOver with the paint-alpha-folded colors, and the accelerated and
+// scalar arms stay pixel-identical.
+TEST(SWCanvas, GradientPaintAlphaScalesLikeGPU) {
+  using namespace skity;
+  std::vector<uint32_t> rows[2];
+  for (int accel : {1, 0}) {
+    skity::sw_accel::SetEnabled(accel != 0);
+    Bitmap bm(8, 4, kPremul_AlphaType, ColorType::kRGBA);
+    auto canvas = Canvas::MakeSoftwareCanvas(&bm);
+    canvas->Clear(ColorSetARGB(255, 0, 0, 255));
+    Paint paint;
+    const Vec4 stops[2] = {Vec4{1.f, 0.f, 0.f, 1.f}, Vec4{0.f, 1.f, 0.f, 1.f}};
+    const Point pts[2] = {{0.f, 0.f, 0.f, 1.f}, {8.f, 0.f, 0.f, 1.f}};
+    paint.SetShader(Shader::MakeLinear(pts, stops, nullptr, 2));
+    paint.SetAlphaF(0.5f);
+    canvas->DrawRect(Rect::MakeWH(8.f, 4.f), paint);
+    // Half of the gradient color over opaque blue keeps the destination
+    // opaque; the first pixel (t = 0.0625) is mostly red.
+    EXPECT_EQ(ColorGetA(bm.GetPixel(0, 0)), 255u);
+    EXPECT_EQ(ColorGetA(bm.GetPixel(7, 0)), 255u);
+    EXPECT_GT(ColorGetR(bm.GetPixel(0, 0)), 100u);
+    EXPECT_GT(ColorGetG(bm.GetPixel(7, 0)), 100u);
+    EXPECT_LT(ColorGetB(bm.GetPixel(0, 0)), 200u);
+    for (uint32_t y = 0; y < 4; ++y) {
+      for (uint32_t x = 0; x < 8; ++x) {
+        rows[accel].push_back(bm.GetPixel(x, y));
+      }
+    }
+  }
+  skity::sw_accel::SetEnabled(true);
+  EXPECT_EQ(rows[1], rows[0]);
+}
+
+// Text drawn through a shader paint must scale by the paint alpha too (the
+// glyph paths fill through the same gradient brush as plain shapes).
+TEST(SWCanvas, GradientTextPaintAlphaScalesLikeGPU) {
+  using namespace skity;
+  auto face = Typeface::MakeFromFile(SKITY_FONT_DIR
+                                     "fonts/resources/Roboto-Regular.ttf");
+  if (face == nullptr) {
+    GTEST_SKIP() << "no typeface on this host";
+  }
+  const Color background = ColorSetARGB(255, 0, 0, 255);
+  const GlyphID glyph = face->UnicharToGlyph('H');
+  ASSERT_NE(glyph, 0);
+  const TextRun run(Font(face, 24), {glyph}, {6.f}, {30.f});
+  const TextBlob blob({run});
+  std::vector<uint32_t> rows[2];
+  for (int accel : {1, 0}) {
+    skity::sw_accel::SetEnabled(accel != 0);
+    Bitmap bm(48, 40, kPremul_AlphaType, ColorType::kRGBA);
+    {
+      auto canvas = Canvas::MakeSoftwareCanvas(&bm);
+      canvas->Clear(background);
+      Paint paint;
+      const Point pts[2] = {{0.f, 0.f, 0.f, 1.f}, {48.f, 0.f, 0.f, 1.f}};
+      const Vec4 stops[2] = {Vec4{1.f, 1.f, 1.f, 1.f},
+                             Vec4{1.f, 1.f, 1.f, 1.f}};
+      paint.SetShader(Shader::MakeLinear(pts, stops, nullptr, 2));
+      paint.SetAlphaF(0.5f);
+      canvas->DrawTextBlob(&blob, 0.f, 0.f, paint);
+    }
+    // The glyph body is half-alpha white over opaque blue: at half coverage
+    // the red channel stays far below the full-white it reached before the
+    // alpha reached the gradient brush.
+    uint32_t changed = 0;
+    uint32_t max_r = 0;
+    for (uint32_t y = 0; y < 40; ++y) {
+      for (uint32_t x = 0; x < 48; ++x) {
+        const Color c = bm.GetPixel(x, y);
+        rows[accel].push_back(c);
+        if (c == background) {
+          continue;
+        }
+        changed++;
+        max_r = std::max(max_r, ColorGetR(c));
+      }
+    }
+    EXPECT_GT(changed, 50u) << "accel=" << accel;
+    EXPECT_LT(max_r, 200u) << "accel=" << accel;
+  }
+  skity::sw_accel::SetEnabled(true);
+  EXPECT_EQ(rows[1], rows[0]);
 }
 
 TEST(SWCanvas, ImageFilterMovesAndTintsTextBlob) {

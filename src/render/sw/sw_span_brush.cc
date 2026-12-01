@@ -210,8 +210,9 @@ Matrix PointsToUnit(const Point& p0, const Point& p1) {
 
 GradientColorBrush::GradientColorBrush(
     std::vector<Span> const& spans, Bitmap* bitmap, ColorFilter* color_filter,
-    BlendMode blend, Shader::GradientInfo info, Shader::GradientType type)
-    : SWSpanBrush(spans, bitmap, color_filter, blend, 1.f),
+    BlendMode blend, Shader::GradientInfo info, Shader::GradientType type,
+    float global_alpha)
+    : SWSpanBrush(spans, bitmap, color_filter, blend, global_alpha),
       info_(std::move(info)),
       type_(type) {}
 
@@ -291,8 +292,9 @@ class LinearGradientColorBrush : public GradientColorBrush {
   LinearGradientColorBrush(std::vector<Span> const& spans, Bitmap* bitmap,
                            ColorFilter* color_filter, BlendMode blend,
                            Shader::GradientInfo info, Shader::GradientType type,
-                           const Matrix& device_to_local)
-      : GradientColorBrush(spans, bitmap, color_filter, blend, info, type),
+                           const Matrix& device_to_local, float global_alpha)
+      : GradientColorBrush(spans, bitmap, color_filter, blend, info, type,
+                           global_alpha),
         points_to_unit_(PointsToUnit(info_, type_) * device_to_local) {}
   ~LinearGradientColorBrush() override = default;
 
@@ -315,8 +317,9 @@ class SweepGradientColorBrush : public GradientColorBrush {
   SweepGradientColorBrush(std::vector<Span> const& spans, Bitmap* bitmap,
                           ColorFilter* color_filter, BlendMode blend,
                           Shader::GradientInfo info, Shader::GradientType type,
-                          const Matrix& device_to_local)
-      : GradientColorBrush(spans, bitmap, color_filter, blend, info, type),
+                          const Matrix& device_to_local, float global_alpha)
+      : GradientColorBrush(spans, bitmap, color_filter, blend, info, type,
+                           global_alpha),
         points_to_unit_(PointsToUnit(info_, type_) * device_to_local) {}
   ~SweepGradientColorBrush() override = default;
 
@@ -348,8 +351,9 @@ class RadialGradientColorBrush : public GradientColorBrush {
   RadialGradientColorBrush(std::vector<Span> const& spans, Bitmap* bitmap,
                            ColorFilter* color_filter, BlendMode blend,
                            Shader::GradientInfo info, Shader::GradientType type,
-                           const Matrix& device_to_local)
-      : GradientColorBrush(spans, bitmap, color_filter, blend, info, type),
+                           const Matrix& device_to_local, float global_alpha)
+      : GradientColorBrush(spans, bitmap, color_filter, blend, info, type,
+                           global_alpha),
         points_to_unit_(PointsToUnit(info_, type_) * device_to_local) {}
   ~RadialGradientColorBrush() override = default;
 
@@ -373,8 +377,9 @@ class ConicalGradientColorBrush : public GradientColorBrush {
                             ColorFilter* color_filter, BlendMode blend,
                             Shader::GradientInfo info,
                             Shader::GradientType type,
-                            const Matrix& device_to_local)
-      : GradientColorBrush(spans, bitmap, color_filter, blend, info, type),
+                            const Matrix& device_to_local, float global_alpha)
+      : GradientColorBrush(spans, bitmap, color_filter, blend, info, type,
+                           global_alpha),
         device_to_local_(device_to_local),
         points_to_unit_(PointsToUnit(info_, type_)) {}
   ~ConicalGradientColorBrush() override = default;
@@ -529,9 +534,12 @@ class AcceleratedGradientColorBrush : public GradientColorBrush {
                                 ColorFilter* color_filter, BlendMode blend,
                                 Shader::GradientInfo info,
                                 Shader::GradientType type,
-                                const Matrix& device_to_local)
-      : GradientColorBrush(spans, bitmap, color_filter, blend, info, type),
-        device_to_local_(device_to_local) {
+                                const Matrix& device_to_local,
+                                float global_alpha)
+      : GradientColorBrush(spans, bitmap, color_filter, blend, info, type,
+                           global_alpha),
+        device_to_local_(device_to_local),
+        global_alpha(global_alpha) {
     // The scalar twin that renders when the accelerator is disabled, trips
     // its Validate fuse, or rejects this configuration at draw time. This
     // factory only creates the accelerated brush for the four supported
@@ -540,19 +548,23 @@ class AcceleratedGradientColorBrush : public GradientColorBrush {
     switch (type) {
       case Shader::GradientType::kRadial:
         fallback_ = std::make_unique<RadialGradientColorBrush>(
-            spans, bitmap, color_filter, blend, info, type, device_to_local);
+            spans, bitmap, color_filter, blend, info, type, device_to_local,
+            global_alpha);
         break;
       case Shader::GradientType::kSweep:
         fallback_ = std::make_unique<SweepGradientColorBrush>(
-            spans, bitmap, color_filter, blend, info, type, device_to_local);
+            spans, bitmap, color_filter, blend, info, type, device_to_local,
+            global_alpha);
         break;
       case Shader::GradientType::kConical:
         fallback_ = std::make_unique<ConicalGradientColorBrush>(
-            spans, bitmap, color_filter, blend, info, type, device_to_local);
+            spans, bitmap, color_filter, blend, info, type, device_to_local,
+            global_alpha);
         break;
       default:
         fallback_ = std::make_unique<LinearGradientColorBrush>(
-            spans, bitmap, color_filter, blend, info, type, device_to_local);
+            spans, bitmap, color_filter, blend, info, type, device_to_local,
+            global_alpha);
         break;
     }
   }
@@ -691,6 +703,10 @@ class AcceleratedGradientColorBrush : public GradientColorBrush {
       }
     }
     params_.tile_mode = static_cast<int32_t>(info_.tile_mode);
+    // Paint alpha (the GPU's gradient_info.global_alpha uniform): folded
+    // color-level by the kernels, never baked into the LUT (the cache is
+    // keyed on the stop table only).
+    params_.global_alpha = static_cast<uint8_t>(255 * global_alpha);
     params_.use_offsets = !offsets.empty();
     params_.premul_stops = info_.gradientFlags != 0;
     if (params_.use_offsets) {
@@ -726,6 +742,7 @@ class AcceleratedGradientColorBrush : public GradientColorBrush {
   }
 
   Matrix device_to_local_ = {};
+  float global_alpha = 1.f;
   sw_accel::GradientParams params_ = {};
   std::vector<float> seg_start_;
   std::vector<float> seg_end_;
@@ -738,7 +755,7 @@ class AcceleratedGradientColorBrush : public GradientColorBrush {
 std::unique_ptr<GradientColorBrush> GradientColorBrush::MakeGradientColorBrush(
     std::vector<Span> const& spans, Bitmap* bitmap, ColorFilter* color_filter,
     BlendMode blend, Shader::GradientInfo info, Shader::GradientType type,
-    const Matrix& device_to_local) {
+    const Matrix& device_to_local, float global_alpha) {
 #ifdef SKITY_SW_ACCEL
   if (color_filter == nullptr && sw_accel::SupportsGradientMode(blend) &&
       (type == Shader::GradientType::kLinear ||
@@ -749,25 +766,30 @@ std::unique_ptr<GradientColorBrush> GradientColorBrush::MakeGradientColorBrush(
       bitmap->GetAlphaType() == AlphaType::kPremul_AlphaType &&
       bitmap->GetColorType() == ColorType::kRGBA) {
     return std::make_unique<AcceleratedGradientColorBrush>(
-        spans, bitmap, color_filter, blend, info, type, device_to_local);
+        spans, bitmap, color_filter, blend, info, type, device_to_local,
+        global_alpha);
   }
 #endif
   switch (type) {
     case Shader::GradientType::kLinear:
       return std::make_unique<LinearGradientColorBrush>(
-          spans, bitmap, color_filter, blend, info, type, device_to_local);
+          spans, bitmap, color_filter, blend, info, type, device_to_local,
+          global_alpha);
     case Shader::GradientType::kRadial:
       return std::make_unique<RadialGradientColorBrush>(
-          spans, bitmap, color_filter, blend, info, type, device_to_local);
+          spans, bitmap, color_filter, blend, info, type, device_to_local,
+          global_alpha);
     case Shader::GradientType::kConical:
       return std::make_unique<ConicalGradientColorBrush>(
-          spans, bitmap, color_filter, blend, info, type, device_to_local);
+          spans, bitmap, color_filter, blend, info, type, device_to_local,
+          global_alpha);
     case Shader::GradientType::kSweep:
       return std::make_unique<SweepGradientColorBrush>(
-          spans, bitmap, color_filter, blend, info, type, device_to_local);
+          spans, bitmap, color_filter, blend, info, type, device_to_local,
+          global_alpha);
     default:
-      return std::make_unique<GradientColorBrush>(spans, bitmap, color_filter,
-                                                  blend, info, type);
+      return std::make_unique<GradientColorBrush>(
+          spans, bitmap, color_filter, blend, info, type, global_alpha);
   }
 }
 
