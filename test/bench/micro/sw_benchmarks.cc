@@ -432,7 +432,8 @@ class GradientSpanTest : public skity::GradientColorBrush {
   GradientSpanTest(skity::Shader::GradientInfo info,
                    skity::Shader::GradientType type)
       : GradientColorBrush(std::vector<skity::Span>{}, nullptr, nullptr,
-                           skity::BlendMode::kDefault, std::move(info), type) {}
+                           skity::BlendMode::kDefault, std::move(info), type,
+                           1.f) {}
 
   ~GradientSpanTest() override = default;
 
