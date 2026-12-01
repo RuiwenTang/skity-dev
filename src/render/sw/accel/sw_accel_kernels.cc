@@ -1886,25 +1886,27 @@ void ImageRunLinearSrcOverKernel(uint8_t* HWY_RESTRICT dst,
 
 // Blends one row of A8 glyph coverage with a constant premul color, the
 // write-side chain: the global alpha folds into the color at the color
-// level, the blend runs at full coverage, and the mask byte interpolates
-// the blended result with the destination (ApplyCoverage) - exactly like
-// the scalar BlendGlyphMaskRect. The mask is one byte per pixel while a dst
+// level, the blend runs at full coverage, and the mask byte interpolates the
+// blended result with the destination (ApplyCoverage) - exactly like the
+// scalar BlendGlyphMaskRect. The mask is one byte per pixel while a dst
 // pixel is four bytes, so the per-pixel mask broadcast goes through a
-// TableLookupBytes whose index is lane/4: the table vector carries the row
-// bytes contiguously, and because the lookup is per 128-bit lane, lane L
-// reads table bytes 16L..16L+3 - which are exactly the mask bytes of
-// pixels 4L..4L+3 (the same lane-local arithmetic BroadcastLaneByte relies
-// on).
+// TableLookupBytes whose index is the lane-local pixel number ((i / 4) mod
+// 4). The lookup is per 128-bit lane on every x86 target (pshufb) and
+// NEON's single lane, so the table vector is laid out per lane as well:
+// lane L carries the mask bytes of pixels 4L..4L+3 at its bytes 0..3. At
+// 128 bits that is the plain contiguous row prefix.
 template <bool kBlendSrcOver>
 static void MaskRunKernelT(uint8_t* HWY_RESTRICT dst_row,
                            const uint8_t* HWY_RESTRICT mask_row, size_t count,
                            uint32_t src_pm, uint32_t alpha) {
   const hn::ScalableTag<uint8_t> d8;
   const hn::Half<decltype(d8)> d8h;
-  const hn::Half<hn::Half<decltype(d8)>> df8;  // one lane per mask pixel
   const hn::Rebind<uint16_t, decltype(d8h)> d16;
+  const hn::CappedTag<uint8_t, 4> d4;  // one 128-bit lane's worth of mask bytes
   const size_t vl = hn::Lanes(d8);
   const size_t group = vl / 4;  // pixels per iteration
+  const auto mask_idx =
+      hn::And(hn::ShiftRight<2>(hn::Iota(d8, 0)), hn::Set(d8, uint8_t{3}));
 
   // Paint alpha folded into the color (RoundMul(c, 255) == c keeps the
   // identity step free); the mask stays the raw coverage.
@@ -1926,11 +1928,13 @@ static void MaskRunKernelT(uint8_t* HWY_RESTRICT dst_row,
 
   size_t px = 0;
   for (; px + group <= count; px += group) {
-    // The table vector: `group` mask bytes at its start, indexed by lane/4.
+    // The table vector, one lane's mask bytes per 128-bit lane.
     alignas(HWY_MAX_BYTES) uint8_t mask_buf[HWY_MAX_BYTES];
-    hn::StoreU(hn::LoadU(df8, mask_row + px), df8, mask_buf);
-    const auto mask8 = hn::TableLookupBytes(hn::LoadU(d8, mask_buf),
-                                            hn::ShiftRight<2>(hn::Iota(d8, 0)));
+    for (size_t lane = 0; lane * 4 < group; lane++) {
+      hn::StoreU(hn::LoadU(d4, mask_row + px + lane * 4), d4,
+                 mask_buf + lane * 16);
+    }
+    const auto mask8 = hn::TableLookupBytes(hn::LoadU(d8, mask_buf), mask_idx);
     const auto mask_lo = hn::PromoteTo(d16, hn::LowerHalf(d8h, mask8));
     const auto mask_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, mask8));
     if constexpr (!kBlendSrcOver) {
