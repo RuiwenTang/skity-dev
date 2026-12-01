@@ -1192,9 +1192,13 @@ bool FillSolidSpans(BlendMode mode, uint32_t src_pm, uint8_t* dst_base,
       }
     }
   }
+  // The cast resolves the Caller -> function pointer conversion before the
+  // conditional: MSVC rejects a conditional whose operands are a Highway
+  // Caller and nullptr (no conversion either way).
   CoverKernelFn src_over_cover =
       mode == BlendMode::kSrcOver
-          ? HWY_DYNAMIC_DISPATCH(SolidRunSrcOverCoverKernel)
+          ? static_cast<CoverKernelFn>(
+                HWY_DYNAMIC_DISPATCH(SolidRunSrcOverCoverKernel))
           : nullptr;
   for (size_t i = 0; i < span_count; i++) {
     int32_t x = spans[i].x;

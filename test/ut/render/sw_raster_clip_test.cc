@@ -134,6 +134,16 @@ RasterClip RandomBoundsClip(uint32_t& state) {
       static_cast<float>(right), static_cast<float>(bottom)));
 }
 
+// The failure message reads the trace back through getenv("CLIP_TRACE").
+// MSVC has no setenv; _putenv_s is its overwrite equivalent.
+void SetTraceEnv(const std::string& trace) {
+#ifdef _WIN32
+  _putenv_s("CLIP_TRACE", trace.c_str());
+#else
+  setenv("CLIP_TRACE", trace.c_str(), 1);
+#endif
+}
+
 }  // namespace
 
 TEST(SWRasterClip, IntersectAndDifferenceMatchDense) {
@@ -240,7 +250,7 @@ TEST(SWRasterClip, ClipSpansComposeFillCoverage) {
         trace += line;
       }
     }
-    setenv("CLIP_TRACE", trace.c_str(), 1);
+    SetTraceEnv(trace);
 
     // Random fill spans.
     std::vector<Span> fills;
@@ -265,7 +275,7 @@ TEST(SWRasterClip, ClipSpansComposeFillCoverage) {
         trace += line;
       }
     }
-    setenv("CLIP_TRACE", trace.c_str(), 1);
+    SetTraceEnv(trace);
     // Expand the clipped spans densely and compare against the reference
     // product (fill coverage x clip coverage).
     std::vector<int32_t> expect(static_cast<size_t>(kW) * kH, -1);
