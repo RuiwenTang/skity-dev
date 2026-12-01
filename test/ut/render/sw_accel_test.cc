@@ -47,15 +47,17 @@ uint32_t RandomColor(uint32_t& state) {
   return (a << 24) | (r << 16) | (g << 8) | b;
 }
 
-// Scalar mirror of the legacy SolidColorBrush path: fold coverage into src,
-// then the real PorterDuffBlend (the exact function the legacy brush calls).
+// Scalar mirror of the write-side brush chain: blend the full color with
+// the real PorterDuffBlend (the exact function the scalar path calls), then
+// interpolate the result with the destination (ApplyCoverage) - what
+// SWRenderTarget::BlendPixel and the SrcOver cover kernel both implement.
 // Takes and returns memory words (0xAABBGGRR, ColorType::kRGBA layout) like
 // the kernels do.
 uint32_t ReferenceBlend(BlendMode mode, uint32_t src_pm, uint32_t dst_mem,
                         uint8_t cover) {
-  const uint32_t src = cover == 255 ? src_pm : skity::AlphaMulQ(src_pm, cover);
-  return skity::PMColorSwapRB(
-      skity::PorterDuffBlend(src, skity::PMColorSwapRB(dst_mem), mode));
+  return skity::PMColorSwapRB(skity::ApplyCoverage(
+      skity::PorterDuffBlend(src_pm, skity::PMColorSwapRB(dst_mem), mode),
+      skity::PMColorSwapRB(dst_mem), cover));
 }
 
 constexpr int32_t kWidth = 64;
@@ -100,6 +102,16 @@ std::vector<Span> RandomSpans(uint32_t& state) {
   }
   return spans;
 }
+// Same shape, every span at full coverage: the non-SrcOver arms of the
+// accel tests, whose contract declines partial-coverage spans (write-side
+// coverage blends those on the scalar path).
+std::vector<Span> FullCoverSpans(const std::vector<Span>& spans) {
+  std::vector<Span> full = spans;
+  for (Span& sp : full) {
+    sp.cover = 255;
+  }
+  return full;
+}
 
 }  // namespace
 
@@ -130,6 +142,11 @@ TEST(SWAccel, SolidSpansMatchScalarReference) {
       actual = expect;
 
       std::vector<Span> spans = RandomSpans(state);
+      if (mode != BlendMode::kSrcOver) {
+        // Non-SrcOver partial-coverage spans blend on the scalar write path
+        // (write-side coverage); the accel arms here run full coverage.
+        spans = FullCoverSpans(spans);
+      }
       uint32_t src_pm =
           round % 3 == 0 ? edge_colors[round % 3] : RandomColor(state);
       ASSERT_TRUE(FillSolidSpans(
@@ -371,7 +388,7 @@ uint32_t GradientWordRef(const TestGradient& g, int32_t x, int32_t y,
   }
   if (cover != 255) {
     for (int i = 0; i < 4; i++) {
-      ch[i] = (ch[i] * cover) >> 8;
+      ch[i] = skity::MulDiv255Round(ch[i], cover);
     }
   }
   return ch[0] | (ch[1] << 8) | (ch[2] << 16) | (ch[3] << 24);
@@ -684,9 +701,14 @@ TEST(SWAccel, GradientFetchMatchesScalarReference) {
     std::vector<Span> spans;
     for (int32_t y = 0; y < kH; y++) {
       spans.push_back(Span{0, y, kW, 255});
+      // The probe spans ride at full coverage: partial-coverage spans of
+      // non-SrcOver modes blend on the scalar write path, and the kSrc
+      // fetch is only served at full coverage either way. The SrcOver
+      // partial-coverage fold is covered by the canvas-level tests and the
+      // Validate fuse gentries.
       spans.push_back(Span{static_cast<int32_t>(NextRandom(state) % 10), y,
                            static_cast<int32_t>(NextRandom(state) % 30) + 1,
-                           static_cast<int32_t>(NextRandom(state) % 256)});
+                           255});
     }
     ASSERT_TRUE(skity::sw_accel::FillGradientSpans(
         p, BlendMode::kSrc, reinterpret_cast<uint8_t*>(bitmap.data()), kW * 4,
@@ -755,9 +777,14 @@ TEST(SWAccel, GradientSweepMatchesScalarReference) {
     std::vector<Span> spans;
     for (int32_t y = 0; y < kH; y++) {
       spans.push_back(Span{0, y, kW, 255});
+      // The probe spans ride at full coverage: partial-coverage spans of
+      // non-SrcOver modes blend on the scalar write path, and the kSrc
+      // fetch is only served at full coverage either way. The SrcOver
+      // partial-coverage fold is covered by the canvas-level tests and the
+      // Validate fuse gentries.
       spans.push_back(Span{static_cast<int32_t>(NextRandom(state) % 10), y,
                            static_cast<int32_t>(NextRandom(state) % 30) + 1,
-                           static_cast<int32_t>(NextRandom(state) % 256)});
+                           255});
     }
     ASSERT_TRUE(skity::sw_accel::FillGradientSpans(
         p, BlendMode::kSrc, reinterpret_cast<uint8_t*>(bitmap.data()), kW * 4,
@@ -861,9 +888,14 @@ TEST(SWAccel, GradientConicalMatchesScalarReference) {
     std::vector<Span> spans;
     for (int32_t y = 0; y < kH; y++) {
       spans.push_back(Span{0, y, kW, 255});
+      // The probe spans ride at full coverage: partial-coverage spans of
+      // non-SrcOver modes blend on the scalar write path, and the kSrc
+      // fetch is only served at full coverage either way. The SrcOver
+      // partial-coverage fold is covered by the canvas-level tests and the
+      // Validate fuse gentries.
       spans.push_back(Span{static_cast<int32_t>(NextRandom(state) % 10), y,
                            static_cast<int32_t>(NextRandom(state) % 30) + 1,
-                           static_cast<int32_t>(NextRandom(state) % 256)});
+                           255});
     }
     ASSERT_TRUE(skity::sw_accel::FillGradientSpans(
         p, BlendMode::kSrc, reinterpret_cast<uint8_t*>(bitmap.data()), kW * 4,
@@ -933,9 +965,13 @@ TEST(SWAccel, GradientStagedModesBlendOwnFetch) {
     ASSERT_NE(nullptr, p.lut);
     const uint8_t cover = round % 2 == 0 ? 255u : 137u;
 
+    // The kSrc fetch runs at full coverage (write-side coverage: partial
+    // covers of other modes fall back to the scalar write path), and each
+    // mode arm uses full-coverage spans unless it is SrcOver, whose folded
+    // fast form is exercised at the partial cover.
     std::vector<Span> spans;
     for (int32_t y = 0; y < kH; y++) {
-      spans.push_back(Span{0, y, kW, cover});
+      spans.push_back(Span{0, y, kW, 255});
     }
 
     std::vector<uint32_t> fetched(kW * kH);
@@ -944,6 +980,12 @@ TEST(SWAccel, GradientStagedModesBlendOwnFetch) {
         kW, kH, spans.data(), spans.size()));
 
     for (BlendMode mode : modes) {
+      const uint8_t mode_cover =
+          mode == BlendMode::kSrcOver ? cover : uint8_t{255};
+      std::vector<Span> mode_spans;
+      for (int32_t y = 0; y < kH; y++) {
+        mode_spans.push_back(Span{0, y, kW, mode_cover});
+      }
       std::vector<uint32_t> actual(kW * kH);
       for (auto& px : actual) {
         px = RandomColor(state);
@@ -951,16 +993,26 @@ TEST(SWAccel, GradientStagedModesBlendOwnFetch) {
       const std::vector<uint32_t> dst = actual;
       ASSERT_TRUE(skity::sw_accel::FillGradientSpans(
           p, mode, reinterpret_cast<uint8_t*>(actual.data()), kW * 4, kW, kH,
-          spans.data(), spans.size()));
+          mode_spans.data(), mode_spans.size()));
       const int32_t tolerance = mode == BlendMode::kSoftLight ? 2
                                 : mode >= BlendMode::kOverlay ? 1
                                                               : 0;
       for (int32_t y = 0; y < kH; y++) {
         for (int32_t x = 0; x < kW; x++) {
           const size_t idx = static_cast<size_t>(y) * kW + x;
-          const uint32_t want = skity::PMColorSwapRB(
+          // SrcOver at partial coverage interpolates the blended result
+          // with the destination (write-side); every other mode runs at
+          // full coverage, where the interpolation is the identity.
+          const uint32_t blended = skity::PMColorSwapRB(
               skity::PorterDuffBlend(skity::PMColorSwapRB(fetched[idx]),
                                      skity::PMColorSwapRB(dst[idx]), mode));
+          // ApplyCoverage is channelwise, so the blended memory word and the
+          // destination word can go in directly (both in memory layout);
+          // the result stays in memory layout.
+          const uint32_t want =
+              mode == BlendMode::kSrcOver && mode_cover != 255
+                  ? skity::ApplyCoverage(blended, dst[idx], mode_cover)
+                  : blended;
           const uint32_t got = actual[idx];
           if (tolerance == 0) {
             ASSERT_EQ(want, got) << "round " << round << " mode "
@@ -1315,7 +1367,7 @@ TEST(SWAccel, GradientAdvancedModesAccelMatchesLegacy) {
 uint32_t ImagePixelRef(skity::Bitmap* texture, const float m[6],
                        skity::TileMode x_tile, skity::TileMode y_tile,
                        skity::FilterMode filter, int32_t x, int32_t y,
-                       uint8_t alpha) {
+                       uint8_t global_alpha, uint8_t cover) {
   skity::SamplingOptions options{filter, skity::MipmapMode::kNone};
   skity::BitmapSampler sampler(*texture, options, x_tile, y_tile);
   const float fx = x + 0.5f;
@@ -1326,18 +1378,26 @@ uint32_t ImagePixelRef(skity::Bitmap* texture, const float m[6],
   if (texture->GetAlphaType() == skity::AlphaType::kUnpremul_AlphaType) {
     color = skity::ColorToPMColor(color);
   }
-  if (alpha != 255) {
-    color = skity::AlphaMulQ(color, alpha);
+  // The scalar brush folds only the paint alpha at the color level; the
+  // span cover is the write-side coverage (ImageBlendRef interpolates with
+  // the destination).
+  (void)cover;
+  if (global_alpha != 255) {
+    color = skity::PMColorMul(
+        color, skity::ColorSetARGB(global_alpha, global_alpha, global_alpha,
+                                   global_alpha));
   }
   return color;
 }
 
-// The reference blend: coverage is already folded into the color; the real
-// PorterDuffBlend produces the memory word (0xAABBGGRR).
-uint32_t ImageBlendRef(skity::BlendMode mode, uint32_t src_pm,
-                       uint32_t dst_mem) {
-  return skity::PMColorSwapRB(
-      skity::PorterDuffBlend(src_pm, skity::PMColorSwapRB(dst_mem), mode));
+// The reference blend: the color arrives with the paint alpha folded; the
+// real PorterDuffBlend runs at full coverage and the span cover interpolates
+// the result with the destination (write-side chain).
+uint32_t ImageBlendRef(skity::BlendMode mode, uint32_t src_pm, uint32_t dst_mem,
+                       uint8_t cover) {
+  return skity::PMColorSwapRB(skity::ApplyCoverage(
+      skity::PorterDuffBlend(src_pm, skity::PMColorSwapRB(dst_mem), mode),
+      skity::PMColorSwapRB(dst_mem), cover));
 }
 
 skity::sw_accel::ImageParams MakeImageParams(
@@ -1407,6 +1467,16 @@ TEST(SWAccel, ImageSpansMatchLegacySamplerChain) {
                  {skity::BlendMode::kSrc, skity::BlendMode::kSrcOver}) {
               const auto params = MakeImageParams(
                   tex, m, tiles[t], tiles[(t + 1) % 4], filter, global_alpha);
+              // Write-side coverage: partial-coverage spans of kSrc blend on
+              // the scalar path, so the accel arm only serves kSrc at full
+              // span coverage (the fold is then the identity).
+              std::vector<Span> mode_spans = spans;
+              if (mode == skity::BlendMode::kSrc) {
+                for (Span& sp : mode_spans) {
+                  sp.cover = 255;
+                }
+              }
+              const std::vector<Span>& spans = mode_spans;
               std::vector<uint32_t> expect(kWidth * kHeight);
               for (auto& px : expect) {
                 px = RandomColor(state);
@@ -1430,15 +1500,14 @@ TEST(SWAccel, ImageSpansMatchLegacySamplerChain) {
                 if (len <= 0) {
                   continue;
                 }
-                const uint8_t alpha = static_cast<uint8_t>(
-                    skity::MulDiv255Round(span.cover, global_alpha));
                 for (int32_t i = 0; i < len; i++) {
                   const size_t idx = static_cast<size_t>(y) * kWidth + x + i;
                   expect[idx] = ImageBlendRef(
                       mode,
                       ImagePixelRef(tex, m, tiles[t], tiles[(t + 1) % 4],
-                                    filter, x + i, y, alpha),
-                      expect[idx]);
+                                    filter, x + i, y, global_alpha,
+                                    static_cast<uint8_t>(span.cover)),
+                      expect[idx], static_cast<uint8_t>(span.cover));
                 }
               }
 
@@ -1570,20 +1639,27 @@ TEST(SWAccel, MaskRectMatchesScalarChain) {
 
   for (skity::BlendMode mode :
        {skity::BlendMode::kSrc, skity::BlendMode::kSrcOver}) {
+    // Write-side coverage: partial mask bytes of non-SrcOver modes blend on
+    // the scalar path (BlendGlyphMaskRect IS the scalar path here), so the
+    // accel arm only serves kSrc with a full mask.
+    std::vector<uint8_t> mode_mask = mask;
+    if (mode == skity::BlendMode::kSrc) {
+      std::fill(mode_mask.begin(), mode_mask.end(), uint8_t{255});
+    }
     for (uint8_t global_alpha : {255, 128, 1}) {
       std::vector<uint32_t> expect(kMaskW * kMaskH);
       for (auto& px : expect) {
         px = RandomColor(state);
       }
       std::vector<uint32_t> actual = expect;
-      skity::BlendGlyphMaskRect(mask.data(), kMaskW, 0, 0, kMaskW, kMaskH,
+      skity::BlendGlyphMaskRect(mode_mask.data(), kMaskW, 0, 0, kMaskW, kMaskH,
                                 reinterpret_cast<uint8_t*>(expect.data()),
                                 kMaskW * 4, kMaskW, kMaskH, 0xff204060u,
                                 global_alpha, mode);
       ASSERT_TRUE(skity::sw_accel::BlendMaskRect(
           mode, 0xff204060u, global_alpha,
           reinterpret_cast<uint8_t*>(actual.data()), kMaskW * 4, kMaskW, kMaskH,
-          0, 0, mask.data(), kMaskW, kMaskW, kMaskH));
+          0, 0, mode_mask.data(), kMaskW, kMaskW, kMaskH));
       for (size_t i = 0; i < expect.size(); i++) {
         ASSERT_EQ(expect[i], actual[i])
             << "mode " << static_cast<int>(mode) << " alpha "

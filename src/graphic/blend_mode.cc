@@ -9,10 +9,13 @@
 // Licensed under the Apache License Version 2.0 that can be found in the
 // LICENSE file in the root directory of this source tree.
 
+#include <algorithm>
 #include <cmath>
+#include <cstring>
 
 #include "src/graphic/blend_mode_priv.hpp"
 #include "src/graphic/color_priv.hpp"
+#include "src/logging.hpp"
 
 namespace skity {
 
@@ -345,13 +348,13 @@ PMColor AdvancedBlend(PMColor src, PMColor dst, BlendMode mode) {
 }  // namespace
 
 PMColor PorterDuffBlend(PMColor src, PMColor dst, BlendMode mode) {
-  // Note: Porter-Duff modes are only defined to work properly with
-  // premultiplied alpha. That means that none of the R, G or B components can
-  // exceed the alpha value.
-  if (mode > BlendMode::kScreen) {
-    // Advanced modes evaluate in premul f32 with the WGSL formulas the GPU
-    // backend uses (previously these fell back to kSrcOver).
-    return AdvancedBlend(src, dst, mode);
+  if (IsAdvancedBlendMode(mode)) {
+    if (mode <= BlendMode::kLastMode) {
+      return AdvancedBlend(src, dst, mode);
+    }
+    LOGE("PorterDuffBlend does not support BlendMode {}, fallback to {}",
+         BlendMode_Name(mode), BlendMode_Name(BlendMode::kDefault));
+    mode = BlendMode::kDefault;
   }
   switch (mode) {
     case BlendMode::kClear:  // r = 0
@@ -364,39 +367,27 @@ PMColor PorterDuffBlend(PMColor src, PMColor dst, BlendMode mode) {
       if (ColorGetA(src) == 0) {
         return dst;
       }
-      return PMSrcOver(src, dst);
+      return src + PMColorScale(dst, 255 - ColorGetA(src));
     case BlendMode::kDstOver:  // r = d + (1-da)*s
       if (ColorGetA(dst) == 255) {
         return dst;
       }
-      return PMSrcOver(dst, src);
+      return dst + PMColorScale(src, 255 - ColorGetA(dst));
     case BlendMode::kSrcIn:  // r = s * da
-      return (ColorGetA(dst) == 255)
-                 ? src
-                 : AlphaMulQ(src, Alpha255To256(ColorGetA(dst)));
+      return PMColorScale(src, ColorGetA(dst));
     case BlendMode::kDstIn:  // r = d * sa
-      if (ColorGetA(src) == 255) {
-        return dst;
-      }
-      return AlphaMulQ(dst, Alpha255To256(ColorGetA(src)));
+      return PMColorScale(dst, ColorGetA(src));
     case BlendMode::kSrcOut:  // r = s * (1-da)
-      return (ColorGetA(dst) == 0)
-                 ? src
-                 : AlphaMulQ(src, Alpha255To256(255 - ColorGetA(dst)));
+      return PMColorScale(src, 255 - ColorGetA(dst));
     case BlendMode::kDstOut:  // r = d * (1-sa)
-      if (ColorGetA(src) == 0) {
-        return dst;
-      }
-      return AlphaMulQ(dst, Alpha255To256(255 - ColorGetA(src)));
+      return PMColorScale(dst, 255 - ColorGetA(src));
     case BlendMode::kSrcATop:  // r = s*da + d*(1-sa)
-      return AlphaMulQ(src, Alpha255To256(ColorGetA(dst))) +
-             AlphaMulQ(dst, Alpha255To256(255 - ColorGetA(src)));
+      return PMColorWeightedSum(src, ColorGetA(dst), dst, 255 - ColorGetA(src));
     case BlendMode::kDstATop:  // r = d*sa + s*(1-da)
-      return AlphaMulQ(dst, Alpha255To256(ColorGetA(src))) +
-             AlphaMulQ(src, Alpha255To256(255 - ColorGetA(dst)));
+      return PMColorWeightedSum(dst, ColorGetA(src), src, 255 - ColorGetA(dst));
     case BlendMode::kXor:  // r = s*(1-da) + d*(1-sa)
-      return AlphaMulQ(src, Alpha255To256(255 - ColorGetA(dst))) +
-             AlphaMulQ(dst, Alpha255To256(255 - ColorGetA(src)));
+      return PMColorWeightedSum(src, 255 - ColorGetA(dst), dst,
+                                255 - ColorGetA(src));
     case BlendMode::kPlus:  // r = min(s + d, 1)
       return ColorSetARGB(std::min(ColorGetA(src) + ColorGetA(dst), 255u),
                           std::min(ColorGetR(src) + ColorGetR(dst), 255u),

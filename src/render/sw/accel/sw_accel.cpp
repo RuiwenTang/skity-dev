@@ -28,6 +28,7 @@ HWY_EXPORT(SolidRunClearKernel);
 HWY_EXPORT(SolidRunSrcKernel);
 HWY_EXPORT(SolidRunDstKernel);
 HWY_EXPORT(SolidRunSrcOverKernel);
+HWY_EXPORT(SolidRunSrcOverCoverKernel);
 HWY_EXPORT(SolidRunDstOverKernel);
 HWY_EXPORT(SolidRunSrcInKernel);
 HWY_EXPORT(SolidRunDstInKernel);
@@ -100,6 +101,7 @@ HWY_EXPORT(MaskRunSrcOverKernel);
 namespace {
 
 using RunKernelFn = void (*)(uint8_t*, size_t, uint32_t);
+using CoverKernelFn = void (*)(uint8_t*, size_t, uint32_t, uint32_t);
 
 using GradientKernelFn = void (*)(uint8_t*, const GradientParams*, int32_t,
                                   int32_t, size_t, uint32_t);
@@ -298,8 +300,12 @@ RunKernelFn SelectRunKernel(BlendMode mode) {
 // ColorType::kRGBA); used by Validate() to check the dispatched kernels.
 uint32_t ReferenceBlend(BlendMode mode, uint32_t src_pm, uint32_t dst_mem,
                         uint8_t cover) {
-  const uint32_t src = cover == 255 ? src_pm : AlphaMulQ(src_pm, cover);
-  return PMColorSwapRB(PorterDuffBlend(src, PMColorSwapRB(dst_mem), mode));
+  // The write-side chain: blend the full color, then interpolate the result
+  // with the destination (ApplyCoverage) - what the scalar BlendPixel and
+  // the SrcOver cover kernel both implement.
+  return PMColorSwapRB(
+      ApplyCoverage(PorterDuffBlend(src_pm, PMColorSwapRB(dst_mem), mode),
+                    PMColorSwapRB(dst_mem), cover));
 }
 
 // Scalar mirror of the legacy gradient chain (GradientColorBrush::
@@ -497,7 +503,10 @@ uint32_t ReferenceImageColor(const ImageParams& p, int32_t x, int32_t y) {
     const uint32_t word =
         texel(static_cast<int32_t>(ix), static_cast<int32_t>(iy));
     for (int c = 0; c < 4; c++) {
-      ch[c] = static_cast<float>((word >> (c * 8)) & 0xff) / 255.f;
+      // Bytes, not normalized floats: the scalar nearest sampler returns the
+      // texel bytes directly (no float round-trip), and the trailing
+      // unpremul fold below consumes byte values.
+      ch[c] = static_cast<float>((word >> (c * 8)) & 0xff);
     }
   } else {
     const float tx = uu * p.tex_width;
@@ -571,13 +580,19 @@ uint32_t ReferenceImageColor(const ImageParams& p, int32_t x, int32_t y) {
 // Coverage fold + real PorterDuffBlend over memory words, mirroring the
 // legacy brush -> BlendPixelH boundary.
 uint32_t ReferenceImageBlend(BlendMode mode, uint32_t src_mem, uint32_t dst_mem,
-                             uint8_t alpha) {
+                             uint8_t ga, uint8_t cover) {
+  // The kernel chain: paint alpha folds into the color (MulDiv255Round),
+  // the blend runs at full coverage, and the span cover interpolates the
+  // result with the destination (write-side).
   const uint32_t src_pm = PMColorSwapRB(src_mem);
-  const uint32_t src = alpha == 255 ? src_pm : AlphaMulQ(src_pm, alpha);
-  return PMColorSwapRB(PorterDuffBlend(src, PMColorSwapRB(dst_mem), mode));
+  const uint32_t src =
+      ga == 255 ? src_pm : PMColorMul(src_pm, ColorSetARGB(ga, ga, ga, ga));
+  return PMColorSwapRB(
+      ApplyCoverage(PorterDuffBlend(src, PMColorSwapRB(dst_mem), mode),
+                    PMColorSwapRB(dst_mem), cover));
 }
 
-void ValidateImages() {
+bool ValidateImages() {
   // Image kernels against the scalar legacy chain: premul and unpremul
   // textures, both filters, every tile-mode pair, both supported blend modes
   // and two coverage levels. The probe rows sweep across and past the
@@ -628,6 +643,11 @@ void ValidateImages() {
         p.src_premul = alpha_type == 1;
         for (BlendMode mode : {BlendMode::kSrc, BlendMode::kSrcOver}) {
           for (uint32_t alpha : {255u, 128u}) {
+            // The value drives the paint alpha for both modes; the span
+            // cover only for SrcOver (the runtime gate keeps kSrc at full
+            // coverage - its kernel stores without interpolating).
+            p.global_alpha = static_cast<uint8_t>(alpha);
+            const uint32_t cover = mode == BlendMode::kSrcOver ? alpha : 255u;
             for (int32_t y : {0, 3, 17}) {
               constexpr int32_t kCount = 37;
               uint32_t dst[kCount];
@@ -635,15 +655,15 @@ void ValidateImages() {
               for (int32_t i = 0; i < kCount; i++) {
                 dst[i] = ColorToPMColor(
                     static_cast<uint32_t>(i * 2654435761u + 0x40404040u));
-                expect[i] =
-                    ReferenceImageBlend(mode, ReferenceImageColor(p, i, y),
-                                        dst[i], static_cast<uint8_t>(alpha));
+                expect[i] = ReferenceImageBlend(
+                    mode, ReferenceImageColor(p, i, y), dst[i],
+                    static_cast<uint8_t>(alpha), static_cast<uint8_t>(cover));
               }
               ImageKernelFn kernel = SelectImageKernel(p, mode);
-              kernel(reinterpret_cast<uint8_t*>(dst), &p, 0, y, kCount, alpha);
+              kernel(reinterpret_cast<uint8_t*>(dst), &p, 0, y, kCount, cover);
               for (int32_t i = 0; i < kCount; i++) {
                 if (dst[i] != expect[i]) {
-                  return;
+                  return false;
                 }
               }
             }
@@ -652,22 +672,27 @@ void ValidateImages() {
       }
     }
   }
+  return true;
 }
 
 // Scalar mirror of the legacy glyph-mask blend chain (Brush coverage fold:
-// MulDiv255Round(mask, alpha) then AlphaMulQ into the color, skipping the
-// fold at full coverage, then the real PorterDuffBlend), over memory words.
+// MulDiv255Round(mask, alpha) then MulDiv255Round into the color, then the
+// real PorterDuffBlend), over memory words.
 uint32_t ReferenceMaskBlend(BlendMode mode, uint32_t src_pm, uint8_t coverage,
                             uint8_t alpha, uint32_t dst_mem) {
-  uint32_t m = coverage;
-  if (alpha != 255) {
-    m = MulDiv255Round(m, alpha);
-  }
-  const uint32_t src = m == 255 ? src_pm : AlphaMulQ(src_pm, m);
-  return PMColorSwapRB(PorterDuffBlend(src, PMColorSwapRB(dst_mem), mode));
+  // The scalar BlendGlyphMaskRect chain: the global alpha folds into the
+  // color, the blend runs at full coverage, and the raw mask byte
+  // interpolates the result with the destination.
+  const uint32_t src =
+      alpha == 255
+          ? src_pm
+          : PMColorMul(src_pm, ColorSetARGB(alpha, alpha, alpha, alpha));
+  return PMColorSwapRB(
+      ApplyCoverage(PorterDuffBlend(src, PMColorSwapRB(dst_mem), mode),
+                    PMColorSwapRB(dst_mem), coverage));
 }
 
-void ValidateMasks() {
+bool ValidateMasks() {
   // Mask kernels against the scalar legacy chain: both supported modes, two
   // global alphas and mask rows with every coverage edge (0, 1, 64, 128,
   // 254, 255), row lengths past the vector and across the tail. Bit-exact.
@@ -677,30 +702,39 @@ void ValidateMasks() {
     mask[i] = kEdgeValues[(i * 7) % 6];
   }
   for (BlendMode mode : {BlendMode::kSrc, BlendMode::kSrcOver}) {
+    // The runtime gate keeps kSrc on full masks (its kernel stores the
+    // color without a coverage interpolation); SrcOver exercises every
+    // coverage edge through the write-side interpolation.
+    uint8_t mode_mask[71];
+    for (size_t i = 0; i < sizeof(mode_mask); i++) {
+      mode_mask[i] = mode == BlendMode::kSrc ? 255 : mask[i];
+    }
     MaskKernelFn kernel = SelectMaskKernel(mode);
     for (uint32_t alpha : {255u, 128u}) {
       uint32_t dst[71];
       uint32_t expect[71];
       for (size_t i = 0; i < 71; i++) {
         dst[i] = ColorToPMColor(static_cast<uint32_t>(i * 2654435761u));
-        expect[i] = ReferenceMaskBlend(mode, 0xff204060u, mask[i],
+        expect[i] = ReferenceMaskBlend(mode, 0xff204060u, mode_mask[i],
                                        static_cast<uint8_t>(alpha), dst[i]);
       }
-      kernel(reinterpret_cast<uint8_t*>(dst), mask, 71, 0xff204060u, alpha);
+      kernel(reinterpret_cast<uint8_t*>(dst), mode_mask, 71, 0xff204060u,
+             alpha);
       for (size_t i = 0; i < 71; i++) {
         if (dst[i] != expect[i]) {
-          return;
+          return false;
         }
       }
     }
   }
+  return true;
 }
 
 std::once_flag g_validate_once;
 bool g_available = false;
 
-void ValidateGradients();
-void ValidateGradientModes();
+bool ValidateGradients();
+bool ValidateGradientModes();
 
 void ValidateOnce() {
   // Same deterministic pattern shape as the unit tests: rows longer than a
@@ -758,13 +792,27 @@ void ValidateOnce() {
   }
   for (const Entry& e : entries) {
     for (uint32_t src_pm : srcs) {
+      // Full coverage for every mode; partial coverage runs through the
+      // write-side SrcOver cover kernel below (the non-SrcOver kernels stay
+      // gated to full coverage like the runtime call sites).
+      e.kernel(reinterpret_cast<uint8_t*>(out), 71, src_pm);
+      for (size_t i = 0; i < 71; i++) {
+        if (out[i] != ReferenceBlend(e.mode, src_pm, dst[i], 255)) {
+          return;
+        }
+        out[i] = dst[i];
+      }
+    }
+  }
+  {
+    auto cover_kernel = HWY_DYNAMIC_DISPATCH(SolidRunSrcOverCoverKernel);
+    for (uint32_t src_pm : srcs) {
       for (int cover_int = 0; cover_int < 256; cover_int += 5) {
         const uint8_t cover = static_cast<uint8_t>(cover_int);
-        const uint32_t scaled =
-            cover == 255 ? src_pm : AlphaMulQ(src_pm, cover);
-        e.kernel(reinterpret_cast<uint8_t*>(out), 71, scaled);
+        cover_kernel(reinterpret_cast<uint8_t*>(out), 71, src_pm, cover);
         for (size_t i = 0; i < 71; i++) {
-          if (out[i] != ReferenceBlend(e.mode, src_pm, dst[i], cover)) {
+          if (out[i] !=
+              ReferenceBlend(BlendMode::kSrcOver, src_pm, dst[i], cover)) {
             return;
           }
           out[i] = dst[i];
@@ -772,14 +820,17 @@ void ValidateOnce() {
       }
     }
   }
-  ValidateGradients();
-  ValidateImages();
-  ValidateMasks();
-  ValidateGradientModes();
+  // Every stage must pass before the accelerator is marked available: a
+  // stage's `return false` keeps g_available false, so the renderer falls
+  // back to the scalar path for the whole process.
+  if (!ValidateGradients() || !ValidateImages() || !ValidateMasks() ||
+      !ValidateGradientModes()) {
+    return;
+  }
   g_available = true;
 }
 
-void ValidateGradients() {
+bool ValidateGradients() {
   // Gradient kernels against the scalar legacy chain through the LUT: every
   // tile mode, an offsets fixture and a uniform fixture; the row sweeps t
   // across and past [0, 1] so all remap branches run. The SrcOver variant
@@ -814,7 +865,7 @@ void ValidateGradients() {
     lin.colors = colors4;
     uint32_t lin_lut[512];
     if (!BuildGradientLUT(lin, lin_lut)) {
-      return;
+      return false;
     }
     lin.lut = lin_lut;
     lin.lut_entries = 512;
@@ -835,7 +886,7 @@ void ValidateGradients() {
     rad.colors = colors3;
     uint32_t rad_lut[512];
     if (!BuildGradientLUT(rad, rad_lut)) {
-      return;
+      return false;
     }
     rad.lut = rad_lut;
     rad.lut_entries = 512;
@@ -853,6 +904,12 @@ void ValidateGradients() {
     sw.m12 = -0.55f;
     sw.sweep_bias = 0.1f;
     sw.sweep_scale = 1.3f;
+    sw.use_offsets = true;
+    sw.first_offset = 0.20f;
+    sw.color_count = 4;
+    sw.seg_start = seg4s;
+    sw.seg_end = seg4e;
+    sw.colors = colors4;
 
     // Conical fixtures classified by the same scalar pre-map as
     // ConicalGradientColorBrush::OnPreBrush. The device matrix maps the
@@ -905,6 +962,24 @@ void ValidateGradients() {
         make_conical(5, 1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 0, 0, 0.f, 0.f,
                      0.f, 0.f, 0.f, 0.25f);
 
+    // Conical fixtures share one device matrix shape (per-type translate
+    // tweaks keep t inside the interesting range).
+    for (GradientParams* cp :
+         {&con_gen2, &con_gen0, &con_gen1, &con_rad, &con_strip}) {
+      cp->tile_mode = tile;
+      cp->m00 = 0.04f;
+      cp->m01 = 0.f;
+      cp->m02 = -0.7f;
+      cp->m10 = 0.f;
+      cp->m11 = 0.04f;
+      cp->m12 = -0.9f;
+      cp->use_offsets = true;
+      cp->first_offset = 0.20f;
+      cp->color_count = 4;
+      cp->seg_start = seg4s;
+      cp->seg_end = seg4e;
+      cp->colors = colors4;
+    }
     auto build_lut = [](GradientParams& p) -> bool {
       uint32_t* lut = new uint32_t[512];
       if (!BuildGradientLUT(p, lut)) {
@@ -917,51 +992,51 @@ void ValidateGradients() {
     };
     if (!build_lut(sw) || !build_lut(con_gen2) || !build_lut(con_gen0) ||
         !build_lut(con_gen1) || !build_lut(con_rad) || !build_lut(con_strip)) {
-      return;
-    }
-    // Conical fixtures share one device matrix shape (per-type translate
-    // tweaks keep t inside the interesting range).
-    for (GradientParams* cp :
-         {&con_gen2, &con_gen0, &con_gen1, &con_rad, &con_strip}) {
-      cp->tile_mode = tile;
-      cp->m00 = 0.04f;
-      cp->m01 = 0.f;
-      cp->m02 = -0.7f;
-      cp->m10 = 0.f;
-      cp->m11 = 0.04f;
-      cp->m12 = -0.9f;
+      return false;
     }
 
     struct GEntry {
       const GradientParams* p;
       GradientKernelFn k;
+      bool src_over;  // only SrcOver carries partial coverage at runtime
     };
     const GEntry gentries[] = {
-        {&lin, HWY_DYNAMIC_DISPATCH(GradientRunLinearSrcKernel)},
-        {&lin, HWY_DYNAMIC_DISPATCH(GradientRunLinearSrcOverKernel)},
-        {&rad, HWY_DYNAMIC_DISPATCH(GradientRunRadialSrcKernel)},
-        {&rad, HWY_DYNAMIC_DISPATCH(GradientRunRadialSrcOverKernel)},
-        {&sw, HWY_DYNAMIC_DISPATCH(GradientRunSweepSrcKernel)},
-        {&sw, HWY_DYNAMIC_DISPATCH(GradientRunSweepSrcOverKernel)},
-        {&con_gen2, HWY_DYNAMIC_DISPATCH(GradientRunConicalGeneralSrcKernel)},
+        {&lin, HWY_DYNAMIC_DISPATCH(GradientRunLinearSrcKernel), false},
+        {&lin, HWY_DYNAMIC_DISPATCH(GradientRunLinearSrcOverKernel), true},
+        {&rad, HWY_DYNAMIC_DISPATCH(GradientRunRadialSrcKernel), false},
+        {&rad, HWY_DYNAMIC_DISPATCH(GradientRunRadialSrcOverKernel), true},
+        {&sw, HWY_DYNAMIC_DISPATCH(GradientRunSweepSrcKernel), false},
+        {&sw, HWY_DYNAMIC_DISPATCH(GradientRunSweepSrcOverKernel), true},
+        {&con_gen2, HWY_DYNAMIC_DISPATCH(GradientRunConicalGeneralSrcKernel),
+         false},
         {&con_gen2,
          HWY_DYNAMIC_DISPATCH(GradientRunConicalGeneralSrcOverKernel)},
-        {&con_gen0, HWY_DYNAMIC_DISPATCH(GradientRunConicalGeneralSrcKernel)},
+        {&con_gen0, HWY_DYNAMIC_DISPATCH(GradientRunConicalGeneralSrcKernel),
+         false},
         {&con_gen0,
          HWY_DYNAMIC_DISPATCH(GradientRunConicalGeneralSrcOverKernel)},
-        {&con_gen1, HWY_DYNAMIC_DISPATCH(GradientRunConicalGeneralSrcKernel)},
+        {&con_gen1, HWY_DYNAMIC_DISPATCH(GradientRunConicalGeneralSrcKernel),
+         false},
         {&con_gen1,
          HWY_DYNAMIC_DISPATCH(GradientRunConicalGeneralSrcOverKernel)},
-        {&con_rad, HWY_DYNAMIC_DISPATCH(GradientRunConicalRadialSrcKernel)},
-        {&con_rad, HWY_DYNAMIC_DISPATCH(GradientRunConicalRadialSrcOverKernel)},
-        {&con_strip, HWY_DYNAMIC_DISPATCH(GradientRunConicalStripSrcKernel)},
+        {&con_rad, HWY_DYNAMIC_DISPATCH(GradientRunConicalRadialSrcKernel),
+         false},
+        {&con_rad, HWY_DYNAMIC_DISPATCH(GradientRunConicalRadialSrcOverKernel),
+         true},
+        {&con_strip, HWY_DYNAMIC_DISPATCH(GradientRunConicalStripSrcKernel),
+         false},
         {&con_strip,
          HWY_DYNAMIC_DISPATCH(GradientRunConicalStripSrcOverKernel)},
     };
     uint32_t out[29];
     for (const GEntry& e : gentries) {
       for (int32_t y : {0, 3, 17}) {
+        // kSrc runs at full coverage only (the runtime gate); SrcOver also
+        // exercises the write-side interpolation at a partial cover.
         for (uint32_t cover : {255u, 128u}) {
+          if (!e.src_over && cover != 255u) {
+            continue;
+          }
           memset(out, 0, sizeof(out));
           e.k(reinterpret_cast<uint8_t*>(out), e.p, 0, y, 29, cover);
           for (int32_t i = 0; i < 29; i++) {
@@ -970,7 +1045,7 @@ void ValidateGradients() {
               // Pre-LerpColor transparent lane (conical discriminant / xt):
               // the kernel zeroes the whole word before any blending.
               if (out[i] != 0) {
-                return;
+                return false;
               }
               continue;
             }
@@ -980,20 +1055,21 @@ void ValidateGradients() {
               // BuildGradientLUT).
               continue;
             }
+            // Write-side coverage for the SrcOver variants. The buffer
+            // starts zeroed, so B = word + RoundMul(0, 255 - sa) = word and
+            // the interpolation collapses to a per-channel MulDiv255Round
+            // toward transparent. kSrc entries run at full coverage (the
+            // runtime gate).
             uint32_t expect = ReferenceGradientColor(*e.p, t);
             if (cover != 255) {
-              uint32_t ch[4] = {expect & 0xff, (expect >> 8) & 0xff,
-                                (expect >> 16) & 0xff, (expect >> 24) & 0xff};
-              for (int c = 0; c < 4; c++) {
-                ch[c] = (ch[c] * cover) >> 8;
-              }
-              expect = ch[0] | (ch[1] << 8) | (ch[2] << 16) | (ch[3] << 24);
+              expect =
+                  PMColorMul(expect, ColorSetARGB(cover, cover, cover, cover));
             }
             for (int shift = 0; shift < 32; shift += 8) {
               const int32_t d = static_cast<int32_t>((out[i] >> shift) & 0xff) -
                                 static_cast<int32_t>((expect >> shift) & 0xff);
               if ((d < 0 ? -d : d) > 4) {
-                return;
+                return false;
               }
             }
           }
@@ -1001,9 +1077,10 @@ void ValidateGradients() {
       }
     }
   }
+  return true;
 }
 
-void ValidateGradientModes() {
+bool ValidateGradientModes() {
   // The variable-src engines behind the staged gradient path. Each engine is
   // driven with per-pixel src words cycling the premul patterns (sa varies
   // within one run, covering the 0/255 shortcut boundaries) and is compared
@@ -1033,7 +1110,8 @@ void ValidateGradientModes() {
   for (BlendMode mode : modes) {
     VariableKernelFn kernel = SelectVariableKernel(mode);
     if (kernel == nullptr) {
-      return;  // dispatch table incomplete - fail the fuse
+      // Dispatch table incomplete: fail the fuse.
+      return false;
     }
     uint32_t out[71];
     memcpy(out, dst, sizeof(out));
@@ -1049,11 +1127,12 @@ void ValidateGradientModes() {
         const int32_t d = static_cast<int32_t>((out[i] >> shift) & 0xff) -
                           static_cast<int32_t>((expect >> shift) & 0xff);
         if ((d < 0 ? -d : d) > tolerance) {
-          return;
+          return false;
         }
       }
     }
   }
+  return true;
 }
 
 }  // namespace
@@ -1088,6 +1167,22 @@ bool FillSolidSpans(BlendMode mode, uint32_t src_pm, uint8_t* dst_base,
   if (kernel == nullptr) {
     return false;
   }
+  // Write-side coverage: partial-coverage spans of non-SrcOver modes blend
+  // on the scalar path (SWRenderTarget interpolates the blended result with
+  // the destination; only the SrcOver kernels carry that interpolation).
+  // Full-coverage spans keep the plain kernels (the interpolation is the
+  // identity at coverage 255).
+  if (mode != BlendMode::kSrcOver) {
+    for (size_t i = 0; i < span_count; i++) {
+      if (spans[i].cover != 255) {
+        return false;
+      }
+    }
+  }
+  CoverKernelFn src_over_cover =
+      mode == BlendMode::kSrcOver
+          ? HWY_DYNAMIC_DISPATCH(SolidRunSrcOverCoverKernel)
+          : nullptr;
   for (size_t i = 0; i < span_count; i++) {
     int32_t x = spans[i].x;
     int32_t y = spans[i].y;
@@ -1111,11 +1206,16 @@ bool FillSolidSpans(BlendMode mode, uint32_t src_pm, uint8_t* dst_base,
     } else if (cover > 255) {
       cover = 255;
     }
-    const uint32_t scaled =
-        cover == 255 ? src_pm : AlphaMulQ(src_pm, static_cast<unsigned>(cover));
-    kernel(dst_base + static_cast<size_t>(y) * row_bytes +
-               static_cast<size_t>(x) * 4,
-           static_cast<size_t>(len), scaled);
+    uint8_t* dst = dst_base + static_cast<size_t>(y) * row_bytes +
+                   static_cast<size_t>(x) * 4;
+    if (src_over_cover != nullptr && cover != 255) {
+      // Write-side SrcOver: blend the full color, then interpolate with the
+      // destination.
+      src_over_cover(dst, static_cast<size_t>(len), src_pm,
+                     static_cast<uint32_t>(cover));
+    } else {
+      kernel(dst, static_cast<size_t>(len), src_pm);
+    }
   }
   return true;
 }
@@ -1251,6 +1351,18 @@ bool FillGradientSpans(const GradientParams& params, BlendMode mode,
   if (mode == BlendMode::kDst) {
     return true;
   }
+  // Write-side coverage: partial-coverage spans of non-SrcOver modes blend
+  // on the scalar path (SWRenderTarget interpolates the blended result with
+  // the destination - the folded-src form below is only exact for SrcOver).
+  // Full-coverage spans keep the kernels (the interpolation is the identity
+  // at coverage 255).
+  if (mode != BlendMode::kSrcOver) {
+    for (size_t i = 0; i < span_count; i++) {
+      if (spans[i].cover != 255) {
+        return false;
+      }
+    }
+  }
   const bool fused = mode == BlendMode::kSrc || mode == BlendMode::kSrcOver;
   GradientKernelFn kernel = nullptr;
   if (fused) {
@@ -1358,6 +1470,19 @@ bool FillImageSpans(const ImageParams& params, BlendMode mode,
   if (kernel == nullptr) {
     return false;
   }
+  // Write-side coverage: partial-coverage spans of non-SrcOver modes blend
+  // on the scalar path (SWRenderTarget interpolates the blended result with
+  // the destination - the folded-src form below is only exact for SrcOver).
+  // Full-coverage spans keep the kernels (the interpolation is the identity
+  // at coverage 255).
+  if (mode != BlendMode::kSrcOver) {
+    for (size_t i = 0; i < span_count; i++) {
+      if (spans[i].cover != 255) {
+        return false;
+      }
+    }
+  }
+
   // The caller (PixmapBrush) validates its configuration before building the
   // params; re-check the invariants the kernel itself relies on (the u32
   // offset math needs the texture to fit, and non-finite matrix entries
@@ -1393,13 +1518,13 @@ bool FillImageSpans(const ImageParams& params, BlendMode mode,
     if (len <= 0) {
       continue;
     }
-    // Brush() folds the span cover with the brush's global alpha
-    // (MulDiv255Round), matching the fixed scalar path.
+    // The kernel folds the paint alpha (params) and then the raw span cover,
+    // each with MulDiv255Round - the same sequential chain as the scalar
+    // brush's BrushH.
     const uint32_t cover = static_cast<uint32_t>(spans[i].cover) & 0xffu;
-    const uint32_t alpha = MulDiv255Round(cover, params.global_alpha);
     kernel(dst_base + static_cast<size_t>(y) * row_bytes +
                static_cast<size_t>(x) * 4,
-           &params, x, y, static_cast<size_t>(len), alpha);
+           &params, x, y, static_cast<size_t>(len), cover);
   }
   return true;
 }
@@ -1417,6 +1542,18 @@ bool BlendMaskRect(BlendMode mode, uint32_t src_pm, uint8_t global_alpha,
   MaskKernelFn kernel = SelectMaskKernel(mode);
   if (kernel == nullptr || mask == nullptr || width < 0 || height < 0) {
     return false;
+  }
+  // Same write-side coverage rule as the span fills: non-SrcOver modes with
+  // any partial mask byte blend through the scalar BlendGlyphMaskRect.
+  if (mode != BlendMode::kSrcOver) {
+    for (int32_t row = 0; row < height; row++) {
+      const uint8_t* mask_row = mask + static_cast<size_t>(row) * mask_stride;
+      for (int32_t col = 0; col < width; col++) {
+        if (mask_row[col] != 255) {
+          return false;
+        }
+      }
+    }
   }
   // Clip the rect to the destination surface; the mask pointer follows the
   // clip so the caller can pass an unclipped rect with a full mask.

@@ -15,38 +15,38 @@ class SWRenderTarget {
  public:
   explicit SWRenderTarget(Bitmap* bitmap)
       : bitmap_(bitmap),
-        pixel_addr_(bitmap_ != nullptr ? bitmap->GetPixelAddr() : nullptr) {}
+        pixel_addr_(bitmap && !bitmap->read_only_ ? bitmap->GetPixelAddr()
+                                                  : nullptr) {}
 
   // blend pixel with premultiplied color
   void BlendPixel(uint32_t x, uint32_t y, Color color,
-                  BlendMode blend = BlendMode::kDefault);
+                  BlendMode blend = BlendMode::kDefault,
+                  uint8_t coverage = 255);
 
   void BlendPixel(uint32_t x, uint32_t y, Color4f color,
                   BlendMode blend = BlendMode::kDefault);
 
-  void BlendPixelH(uint32_t x, uint32_t y, PMColor* pm_colors, uint32_t len,
-                   BlendMode blend = BlendMode::kDefault);
+  void BlendPixelH(uint32_t x, uint32_t y, const PMColor* pm_colors,
+                   uint32_t len, BlendMode blend = BlendMode::kDefault,
+                   uint8_t coverage = 255);
 
   void BlendPixelH(uint32_t x, uint32_t y, PMColor pm_color, uint32_t len,
-                   BlendMode blend = BlendMode::kDefault);
+                   BlendMode blend = BlendMode::kDefault,
+                   uint8_t coverage = 255);
 
  private:
-  // True when the row can blend straight against the pixel buffer (premul
-  // ColorType::kRGBA, in bounds) - see BlendPixelH.
-  bool BlendRowDirect(uint32_t x, uint32_t y, uint32_t len);
-
   bool FastBlend(uint32_t x, uint32_t y, Color color, BlendMode blend);
 
   Bitmap* bitmap_;
   uint8_t* pixel_addr_;
 };
 
-// Scalar glyph-mask blend: one coverage byte per pixel folded with the
-// global alpha (MulDiv255Round) and into the constant premul color
-// (AlphaMulQ, skipped at full coverage), then the real PorterDuffBlend.
-// Supports every blend mode and is the reference the accelerated
-// BlendMaskRect must match bit-exactly; the rect must already be clipped to
-// the surface, and the surface must be premul ColorType::kRGBA (the caller
+// Scalar glyph-mask blend: the mask byte is the write-side coverage and the
+// global alpha is the color-level opacity - kSrcOver keeps the folded fast
+// form (algebraically identical), every other mode blends at full source
+// then interpolates the result with the destination. The accelerated
+// BlendMaskRect must match it; the rect must already be clipped to the
+// surface, and the surface must be premul ColorType::kRGBA (the caller
 // gates eligibility).
 void BlendGlyphMaskRect(const uint8_t* mask, size_t mask_stride, int32_t x,
                         int32_t y, int32_t width, int32_t height,

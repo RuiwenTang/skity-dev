@@ -139,7 +139,11 @@ void RunSolidBlend(benchmark::State& state) {
         uint32_t* row =
             pixels.data() + static_cast<size_t>(span.y) * kBlendW + span.x;
         const uint32_t src =
-            span.cover == 255 ? src_pm : skity::AlphaMulQ(src_pm, span.cover);
+            span.cover == 255
+                ? src_pm
+                : skity::PMColorMul(
+                      src_pm, skity::ColorSetARGB(span.cover, span.cover,
+                                                  span.cover, span.cover));
         for (int32_t i = 0; i < span.len; i++) {
           // Memory words are kRGBA; blend in the PMColor convention.
           row[i] = skity::PMColorSwapRB(

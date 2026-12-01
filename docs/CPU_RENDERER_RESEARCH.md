@@ -1437,6 +1437,77 @@ main 自带基线全过,合并后渲染正确);`blend_mode_advanced_grid_sw.png`
 **验证**:unit 1359 过 + 3 skip + 7 禁用(缺口规格);software
 golden-shape/text 全绿;TSAN accel 套件干净。
 
+### 写入侧 coverage 语义 + 约定统一落地(2026-12-01)
+
+缺口 #1/#2 闭环:全管线(标量 + accel)统一为 **write-side coverage**——
+`ApplyCoverage(PorterDuffBlend(src, dst), dst, coverage)`,GPU 忠实语义,
+main 的 7 个规格测试全数恢复通过(含 `ComposedImageFilters` 仍禁用,缺口
+#3 独立)。SrcOver 不再保留折叠快路径:折叠与写入侧仅**代数**等价,整数
+舍入下有 ±1 偏差,而规格测试(BGRA 半覆盖行)钉死的是写入侧位值——
+加速内核补上 blend 后插值(`VariableSrcOverStore` 带 cover 参数 +
+`SolidRunSrcOverCoverKernel`),全覆盖内部走原快路径零开销。
+
+**舍入约定全面采纳 main 家族**(/255 rounding,MulDiv255Round/
+PMColorScale/PMColorWeightedSum/ApplyCoverage):
+- 标量:`BlendPixel` 写入侧插值;`BrushH` 纯 main 设计(opacity 颜色级
+  折叠,coverage 原样到写入);`BlendGlyphMaskRect` 去掉 SrcOver 折叠
+  特例,全模式写入侧(mask 字节 = coverage,不与 global_alpha 预乘);
+- 内核:`VariableSrcOverStore` 从 (256−sa)>>8 截断族改为
+  `src + RoundMul(dst, 255−sa)`;`VarTermScale` 256 基权重修正为 255
+  基(修正后与标量 `PorterDuffBlend` 逐位一致,此前的 256 基配
+  `RoundMul` 会把恒等权重算成 x+1);mask/solid/gradient/image 各
+  折叠点统一 MulDiv255Round;图像内核 ga→cover 两次折叠改为
+  「ga 颜色级 + cover 写入侧」与标量 BrushH 逐步一致;
+- **kSrcATop/kDstATop/kXor 补齐 joint-round 内核**:main 的
+  `PMColorWeightedSum` 对**两个乘积之和**单次舍入,两个独立
+  `RoundMul` 项会差 1。u16 装不下和(≤130050),新增 u32 通道
+  `JointDiv255`(p=256h+l ⟹ floor(p/255)=h+floor((h+l)/255),二层
+  恒等式在 ≤65280 全域穷举验证)+ `WeightedSum32`,solid/variable
+  两侧三模式内核补齐——accel 模式表恢复完整,门控只剩「非 SrcOver
+  部分覆盖回退标量」一条;
+- **`JointLerp`**:ApplyCoverage 的 joint round 在 u16 的精确分解——
+  互补权重下 `lerp(a,b,w) = b ± MulDiv255Round(|a−b|, w)`,两次独立
+  RoundMul 会差 1(保险丝实测抓获);solid cover 内核/SrcOver store/
+  mask 内核共用;
+- 删除死代码:`PMSrcOver`/`Alpha255To256`(旧 256 截断族)。
+
+**保险丝修复(合并前就存在,本次暴露并修好)**:
+1. **传播断裂**:gradients/images/masks/modes 四个子校验失配时只
+   `return`,`ValidateOnce` 无条件 `g_available = true`——保险丝只覆盖
+   solid 段。四段改 bool 返回,`ValidateOnce` 短路聚合,任一失配即全程
+   回退标量;
+2. **`ReferenceImageColor` nearest 分支 bug**:采样字节被 `/255.f`
+   归一化后又截断回整数,任何 <255 字节都变 0(参考答案恒透明)。该段
+   从未被执行过——保险丝先在别的段熄火,传播断裂又把失效吞掉;
+3. **sweep/conical 校验夹具缺 stop table**:sweep 切片(e3cdf857)的
+   夹具从未填 `color_count/seg/colors`,`build_lut(sw)` 恒 false →
+   gentry 段整体从未校验过(同上被吞)。夹具补 4-stop 表,conical
+   共享表循环移到 build 之前。
+
+**顺带修复**:`PixmapBrush` accel 配置缺**目标面**布局检查——kRGBA
+内存字直接写进 BGRA 面,通道对调(BGRABlends... 测试暴露);补
+`bitmap` premul-RGBA 门(与 gradient brush 同款)。图像内核
+`src_premul` 规则改为「仅 kUnpremul 折叠 premul」,与标量
+`CalculateColor` 一致(kOpaque 标注的 CBDT emoji 位图按 premul 处理)。
+
+**测试与基线**:sw_accel 镜像全部对齐写入侧链(含 staged/image 的
+layout 一致性修正);`ft/text_emoji_alpha_color_filter_blending.png`
+重录——HEAD 上即失配(125 px,旧 hw 时代基线与现行 freetype 栅格的
+亚像素漂移,git stash 验证与本切片无关),本切片的写入侧切换再贡献
+30 px(kDifference 行语义变化,预期内);`gradient/sweep_gradient.png`
+补录缺失基线(sweep 切片只提交过 `_sw` 变体)。
+
+**验证**:unit 1359/1359(7 个 main 规格测试恢复,1 个仍禁用=缺口 #3);
+golden-shape 288 过 / golden-text 9 过;TSAN accel 全套干净(全套 7 个
+ShaderWriter 失配为 `WGX_SPIRV_BACKEND=OFF` 的既有环境缺口,HEAD 同样
+失配);cpplint + clang-format 通过;bench 无回归(solid SrcOver
+~10.2 G/s≈12× scalar,gradient multiply 128µs vs legacy 326µs,
+全覆盖内部零开销成立)。
+
+**缺口清单更新**:#1(写入侧 coverage)、#2(BGRA/unpremul 写入)闭环;
+#3(BlendColorFilter premul 组合序)独立遗留;#615 标量 SIMD 回退路径
+候选不变;mipmap 定案不变。
+
 ## 7. 性能预期(机制推算,待 M1 实测校准)
 
 > **校准状态(2026-11)**:以下为开工前的机制推算,现在有实测锚点了。

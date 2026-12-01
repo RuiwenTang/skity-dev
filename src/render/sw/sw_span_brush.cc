@@ -69,49 +69,60 @@ void SWSpanBrush::Brush() {
       continue;
     }
 
-    // Coverage and global alpha must MULTIPLY (MulDiv255Round), not AND: the
-    // bitwise-and turned every partial-coverage span with a fractional paint
-    // alpha into either 0 or the raw alpha bit pattern, so antialiased image
-    // edges under a translucent paint came out far too opaque (e.g. cover 128
-    // x alpha 128 blended at 128 instead of 64).
-    auto u_alpha =
-        static_cast<uint8_t>(MulDiv255Round(span.cover, global_alpha_));
+    BrushH(x, y, len, static_cast<uint8_t>(span.cover & 0xffu));
+  }
+  OnPostBrush();
+}
 
-    if (len == 1 || PureColor()) {
-      PMColor color = CalculateColor(x, y);
+// Opacity (the paint's global alpha) folds into the color at the color
+// level; the span coverage travels untouched to the write, where it
+// interpolates the blended result with the destination
+// (SWRenderTarget::BlendPixel) - the write-side coverage semantics, for
+// SrcOver included (the accelerated SrcOver lanes implement the same
+// interpolation; their interior fast path is exact at full coverage). The
+// order matters: a color filter sees the opacity-applied color, and only
+// the filter's OUTPUT is coverage-faded - a filter that replaces the color
+// outright (e.g. Blend(kSrc)) must not restore the opacity the fold
+// applied, which is exactly what the write-side interpolation guarantees.
+void SWSpanBrush::BrushH(int32_t x, int32_t y, int32_t length,
+                         uint8_t coverage) {
+  const PMColor opacity =
+      ColorSetARGB(global_alpha_, global_alpha_, global_alpha_, global_alpha_);
 
-      if (u_alpha != 255) {
-        color = AlphaMulQ(color, u_alpha);
+  if (length == 1 || PureColor()) {
+    PMColor color = CalculateColor(x, y);
+
+    if (global_alpha_ != 255) {
+      color = PMColorMul(color, opacity);
+    }
+
+    if (color_filter_) {
+      color = color_filter_->FilterColor(color);
+    }
+    render_target_.BlendPixelH(x, y, color, length, blend_, coverage);
+  } else {
+    // Produce the dense color row once, blend it in one call: the
+    // per-span heap buffer and the per-span virtual hop are gone.
+    if (row_colors_.size() < static_cast<size_t>(length)) {
+      row_colors_.resize(static_cast<size_t>(length));
+    }
+
+    for (int32_t l = 0; l < length; l++) {
+      PMColor color = CalculateColor(x + l, y);
+      if (global_alpha_ != 255) {
+        color = PMColorMul(color, opacity);
       }
 
       if (color_filter_) {
         color = color_filter_->FilterColor(color);
       }
-      render_target_.BlendPixelH(x, y, color, len, blend_);
-    } else {
-      // Produce the dense color row once, blend it in one call: the
-      // per-span heap buffer and the per-span virtual hop are gone.
-      if (row_colors_.size() < static_cast<size_t>(len)) {
-        row_colors_.resize(static_cast<size_t>(len));
-      }
 
-      for (int32_t l = 0; l < len; l++) {
-        PMColor color = CalculateColor(x + l, y);
-        if (u_alpha != 255) {
-          color = AlphaMulQ(color, u_alpha);
-        }
-
-        if (color_filter_) {
-          color = color_filter_->FilterColor(color);
-        }
-
-        row_colors_[l] = color;
-      }
-
-      render_target_.BlendPixelH(x, y, row_colors_.data(), len, blend_);
+      row_colors_[l] = color;
     }
+
+    render_target_.BlendPixelH(x, y, row_colors_.data(), length, blend_,
+                               coverage);
   }
-  OnPostBrush();
 }
 
 SolidColorBrush::SolidColorBrush(std::vector<Span> const& spans, Bitmap* bitmap,
@@ -791,10 +802,16 @@ PixmapBrush::PixmapBrush(std::vector<Span> const& spans, Bitmap* bitmap,
   for (float entry : matrix) {
     finite = finite && std::isfinite(entry);
   }
+  // The destination surface must be premul RGBA too: the kernels blend and
+  // store raw memory words in the kRGBA layout, so a BGRA (or unpremul)
+  // target would come back channel-swapped - those draws keep the scalar
+  // path (same gate as the gradient brush).
   accel_ok_ = color_filter == nullptr && sw_accel::SupportsImageMode(blend) &&
               texture_->Width() >= 1 && texture_->Height() >= 1 &&
               offsets_fit && finite && !sampling.UseCubic() &&
               texture_->GetColorType() == ColorType::kRGBA &&
+              bitmap->GetColorType() == ColorType::kRGBA &&
+              bitmap->GetAlphaType() == AlphaType::kPremul_AlphaType &&
               bitmap_sampler_.ColorTransformIsNoop();
   if (accel_ok_) {
     accel_params_.texels = texture_->GetPixelAddr();
@@ -810,8 +827,12 @@ PixmapBrush::PixmapBrush(std::vector<Span> const& spans, Bitmap* bitmap,
     accel_params_.x_tile_mode = static_cast<int32_t>(x_tile_mode);
     accel_params_.y_tile_mode = static_cast<int32_t>(y_tile_mode);
     accel_params_.bilinear = sampling.filter == FilterMode::kLinear;
+    // Premul-fold only for kUnpremul textures, exactly like the scalar
+    // brush's CalculateColor (ColorToPMColor on the unpremul sample): a
+    // kOpaque label means the texels are taken as premul already - CBDT
+    // emoji bitmaps ride this branch.
     accel_params_.src_premul =
-        texture_->GetAlphaType() == AlphaType::kPremul_AlphaType;
+        texture_->GetAlphaType() != AlphaType::kUnpremul_AlphaType;
     accel_params_.global_alpha = static_cast<uint8_t>(255 * global_alpha);
   }
 #endif

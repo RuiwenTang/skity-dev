@@ -62,9 +62,10 @@ SW_ACCEL_API bool IsEnabled();
 
 // Fills a span list into a premul destination with a constant premul color,
 // applying each span's coverage exactly like the legacy SolidColorBrush
-// path (coverage folded into src via AlphaMulQ, then the blend mode). The
-// destination must be ColorType::kRGBA (memory bytes [R, G, B, A],
-// little-endian u32 0xAABBGGRR); src_pm is a PMColor word (0xAARRGGBB).
+// path (coverage folded into src via MulDiv255Round rounding, then the
+// blend mode). The destination must be ColorType::kRGBA (memory bytes
+// [R, G, B, A], little-endian u32 0xAABBGGRR); src_pm is a PMColor word
+// (0xAARRGGBB).
 // Spans are clamped to [0, width) x [0, height) like SWSpanBrush::Brush.
 //
 // Supported modes today: every Porter-Duff coeff mode (kClear through
@@ -181,7 +182,8 @@ const uint32_t* AcquireGradientLUT(const GradientParams& params);
 // Fills a span list with gradient colors fetched per pixel and blended with
 // the given mode. Destination contract is the same as FillSolidSpans
 // (premul ColorType::kRGBA; spans clamped to the surface). Coverage is
-// folded into each fetched color with AlphaMulQ, like the legacy brush.
+// folded into each fetched color with MulDiv255Round rounding, like the
+// legacy brush.
 //
 // kSrc/kSrcOver fuse the fetch and the blend in one pass. Every other mode
 // fetches each span row into a dense color buffer (the same fetch kernels)
@@ -228,8 +230,9 @@ struct ImageParams {
   // Texture alpha type == kPremul (kUnpremul textures premultiply the
   // sampled color after filtering, like the scalar brush).
   bool src_premul;
-  // Paint alpha (255 * paint.GetAlphaF(), the brush's global_alpha_). Each
-  // span folds its coverage with MulDiv255Round(cover, global_alpha).
+  // Paint alpha (255 * paint.GetAlphaF(), the brush's global_alpha_). The
+  // kernel folds it into the sampled color first and the raw span cover
+  // second, each with MulDiv255Round - the scalar brush's sequential chain.
   uint8_t global_alpha;
 };
 
@@ -253,9 +256,10 @@ bool FillImageSpans(const ImageParams& params, BlendMode mode,
 
 // Blends a dense A8 glyph mask with a constant premul color: each mask byte
 // is the pixel coverage, folded with global_alpha via MulDiv255Round and
-// into the color via AlphaMulQ (both truncating, exactly like the scalar
-// brush - the 255-coverage lanes keep the raw color), then blended with the
-// given mode. The rect is clipped to the destination surface bounds; the
+// then into the color via MulDiv255Round (both rounding, exactly like the
+// scalar brush; RoundMul(c, 255) == c keeps full-coverage lanes at the raw
+// color), then blended with the given mode. The rect is clipped to the
+// destination surface bounds; the
 // mask pointer must cover [0, width) x [0, height) of the rect AFTER the
 // clip (the caller shifts it, or lets this function do it - pass the
 // unclipped rect and the mask covering it). kSrc / kSrcOver only; other

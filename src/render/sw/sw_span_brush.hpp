@@ -53,6 +53,12 @@ class SWSpanBrush {
   // (the scalar loop below is the fallback they fall back into).
   virtual void Brush();
 
+  // One clipped span row: opacity folds into the color (color level), the
+  // span coverage reaches the write (SWRenderTarget interpolates the blend
+  // result with the destination). SrcOver keeps the brush-side folded fast
+  // form - see sw_span_brush.cc.
+  virtual void BrushH(int32_t x, int32_t y, int32_t length, uint8_t coverage);
+
  protected:
   // premultiplied color
   virtual Color CalculateColor(int32_t x, int32_t y) = 0;
