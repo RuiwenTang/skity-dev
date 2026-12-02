@@ -1629,12 +1629,9 @@ static void ImageRunKernelT(uint8_t* HWY_RESTRICT dst, const ImageParams* ip,
   const size_t vl = hn::Lanes(d8);
   const size_t group = vl / 4;  // pixels per iteration
 
-  // MapPoint terms, in the scalar expression order. The uv chain below is
-  // contracted like the compiled scalar chain: LLVM turns the plain float
-  // expression (fx * m00 + fy * m01) + m02 into fmadd(fy, m01, fx * m00) +
-  // m02 (verified against the built sampler), so the lanes must use the
-  // same fused form - Highway's intrinsics alone would stay unfused and
-  // drift by 1 ulp at contraction-sensitive coordinates.
+  // MapPoint terms, in the scalar expression order. How the uv chain below
+  // is contracted follows the platform's compiled scalar sampler: see the
+  // comment at the chain.
   const auto k05 = hn::Set(f32, 0.5f);
   const auto fy = hn::Set(f32, y + 0.5f);
   const auto m00 = hn::Set(f32, p.m00);
@@ -1677,11 +1674,21 @@ static void ImageRunKernelT(uint8_t* HWY_RESTRICT dst, const ImageParams* ip,
         hn::ConvertTo(f32, hn::Add(hn::Set(i32, x + static_cast<int32_t>(px)),
                                    hn::Iota(i32, 0))),
         k05);
-    // LLVM contracts the scalar chain into fmadd(fx, m00, fy * m01): the
-    // FIRST product fuses, the second stays pre-rounded (verified against
-    // the compiled sampler) - match that operand order exactly.
+    // The uv chain must round exactly like the compiled scalar MapPoint,
+    // term by term. On ARM LLVM contracts that expression into
+    // fmadd(fx, m00, fy * m01): the FIRST product fuses, the second stays
+    // pre-rounded (verified against the built sampler) - match that operand
+    // order exactly. On x86 the scalar sampler is never contracted (no FMA
+    // at the baseline ISA, and -ffp-contract=off on clang/GCC), so the lanes
+    // stay unfused there: Highway's MulAdd is a real FMA in the AVX2 copy
+    // and the resulting 1-ulp uv drift shifts bilinear taps by one unit.
+#if HWY_ARCH_X86
+    auto u = hn::Add(hn::Add(hn::Mul(fx, m00), hn::Mul(fy, m01)), m02);
+    auto v = hn::Add(hn::Add(hn::Mul(fx, m10), hn::Mul(fy, m11)), m12);
+#else
     auto u = hn::Add(hn::MulAdd(fx, m00, hn::Mul(fy, m01)), m02);
     auto v = hn::Add(hn::MulAdd(fx, m10, hn::Mul(fy, m11)), m12);
+#endif
     // Decal early-out on the raw uv, before remapping (scalar GetColor
     // order): out-of-range decal axes sample as transparent.
     auto decal_mask = hn::MaskFalse(f32);
