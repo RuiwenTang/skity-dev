@@ -1569,3 +1569,33 @@ accel 套件干净;cpplint + clang-format 通过。
 - SIMD 抽象:`simd/simd_p.h`(架构分发)、`core/api-internal_p.h:125-194`(BL_BUILD_OPT/BL_TARGET_OPT 双宏)、CMake 后缀注入 `CMakeLists.txt:928-944`、级联 dispatch 先例 `core/pixelconverter.cpp:1632-1647`
 - 多线程:`raster/workerproc.cpp:260-352`(两遍调度)、`:73-160`(量化 y0 SIMD CommandMatcher)
 - CPU 检测(asmjit CpuInfo + 捆绑规则):`core/runtime.cpp:128-168`
+
+## 9. 构建注意事项(Linux,clang,2026-12-02 实测)
+
+环境:veLinux(Debian 12 用户态,glibc 2.36,GCC 12.2),cmake 4.5.1,Ninja。对照过三套编译器:系统 GCC 12、`buildtools` 自带的 Fuchsia clang 18.0.0、mise 安装的 clang 23.1.6(conda-forge 构建,triple 为 `x86_64-conda-linux-gnu`)。以下问题都已实测复现并修复,新增依赖或换工具链时照此检查。
+
+- Highway 的 `evex512`:clang < 19 不认识这个 target feature,会把整条 target 属性丢弃,Highway 的 AVX-512 内联汇编就按无 target 去编,报 `invalid output constraint 'v'`。修复是在 CMake 里对 clang < 19 给 `skity_sw_accel` 整个 target 定义 `HWY_HAVE_EVEX512=0`。`HWY_HAVE_EVEX512` 只在 GCC 14-15 和 clang 18-21 下为 1;clang >= 22 已移除 `evex512` 这个 feature,Highway 不再请求它,但 512 位指令照常生成(clang 23 实测 `libskity_sw_accel.a` 里 zmm 指令约 4.8 万条,ymm 约 4300 条)。另:Fuchsia clang 18 是 2023 年中的早期快照,不认 `-mavx10.1`(clang >= 20 才支持)。
+- ExternalProject 的安装目录:上游 CMake 的 GNUInstallDirs 在 64 位 Linux 上默认 `lib64`(本机 mise 安装的 cmake 4.5.1 即如此),macOS/Windows 是 `lib`。libpng、libjpeg-turbo、libwebp 已显式传 `-DCMAKE_INSTALL_LIBDIR=lib`,zlib 用它自己的同名变量固定为 `lib`。新增 C 依赖时要照做,否则消费方按 `lib/` 找不到库。
+- 链进 `.so` 的静态库要 `-fPIC`:libjpeg-turbo 的 `turbojpeg.c` 把 `errStr` 存在线程局部变量里,非 PIC 对象下 clang 生成 local-exec TLS 重定位(`R_X86_64_TPOFF32`),链接 `libskity-codec.so` 时报 `local-exec is incompatible with -shared`。加 `-fPIC` 后变为 local-dynamic(`R_X86_64_TLSLD` + `__tls_get_addr`)。zlib、libpng 本来就带 `-fPIC`;libwebp 没有 TLS 变量,暂未加。这与编译器无关:gcc 12 对非 PIC 的 TLS 同样生成 `R_X86_64_TPOFF32`,`gcc -shared` 同样报 `recompile with -fPIC`。
+- C/C++ 编译器必须成对更换:只换 `CMAKE_C_COMPILER`、留着旧的 `CMAKE_CXX_COMPILER` 时,链接由 C++ 编译器驱动,却带上 C 编译器的 implicit link 信息(conda 目录的 `-L` 加 `-lgcc -lgcc_s`),`-lm` 解析到 conda sysroot 里的 ld script(写死 `/lib64/libm.so.6`),而 veLinux 的 glibc 在 `/usr/lib/x86_64-linux-gnu/`,于是报 `cannot open /lib64/libm.so.6`。换编译器要清空构建目录:`CMakeFiles/` 下的探测信息和已编对象都绑定旧工具链。
+- ExternalProject 子构建不继承顶层的编译器和构建工具:zlib、libpng、libjpeg-turbo、libwebp 只认环境变量 `CC`/`CFLAGS` 等,不导出的话会落到系统的 `/usr/bin/cc`;`ninja` 也必须在 PATH 上(子构建不继承 `CMAKE_MAKE_PROGRAM`)。fontconfig 走 meson,同样从环境读取。
+- mise 的 clang(conda-forge 构建)C++ 部分不完整:包里没有 C++ 标准库头文件(`include/c++/` 不存在),`clang++` 链接报 `cannot find -lstdc++`,也没有 libc++ 可切。解法是在 `CFLAGS`/`CXXFLAGS` 里加 `--gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/12 -L/usr/lib/x86_64-linux-gnu`,借用主机 GCC 12 的头文件和 libstdc++。代价是产物的 GLIBCXX 依赖到 3.4.30,正好是 GCC 12 的上限。注意 `.mise-bins/clang` 是个 shell 包装脚本,且 C 驱动模式编 `.cpp` 不链 C++ 运行时,不能拿它验证 C++ 链接是否可用。
+
+实测可用的配置(桥接参数只存在于环境变量里,每个新 shell 都要重新设置):
+
+```bash
+MC=$HOME/.local/share/mise/installs/clang/23.1.6
+export CC=$MC/bin/clang-23 CXX=$MC/bin/clang++-23
+export CFLAGS="--gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/12 -L/usr/lib/x86_64-linux-gnu"
+export CXXFLAGS="$CFLAGS"
+export PATH=$PWD/buildtools/ninja:$PATH
+cmake -S . -B out-clang -G Ninja -DCMAKE_C_COMPILER=$CC -DCMAKE_CXX_COMPILER=$CXX
+ninja -C out-clang
+```
+
+构建后这样核对:
+
+- 所有 `CMakeCache.txt`(含各子构建)里的 `CMAKE_C_COMPILER`/`CMAKE_CXX_COMPILER` 是同一套;
+- `third_party/{libpng,libjpeg-turbo,libwebp}/lib` 存在,且没有 `lib64`;
+- `third_party/fontconfig/meson-logs/meson-log.txt` 里 `FT_Get_BDF_Property` 等 5 项为 YES(为 NO 说明 fontconfig 的编译探测没通过);
+- `readelf -V` 看 `libskity.so`、`libskity-codec.so` 需要的 GLIBCXX/GLIBC 版本是否被目标机器满足。
