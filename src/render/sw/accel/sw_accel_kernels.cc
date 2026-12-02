@@ -1916,26 +1916,25 @@ void ImageRunLinearSrcOverKernel(uint8_t* HWY_RESTRICT dst,
 // NEON's single lane, so the table vector is laid out per lane as well:
 // lane L carries the mask bytes of pixels 4L..4L+3 at its bytes 0..3. At
 // 128 bits that is the plain contiguous row prefix.
-template <bool kBlendSrcOver>
-static void MaskRunKernelT(uint8_t* HWY_RESTRICT dst_row,
-                           const uint8_t* HWY_RESTRICT mask_row, size_t count,
-                           uint32_t src_pm, uint32_t alpha) {
-  const hn::ScalableTag<uint8_t> d8;
-  const hn::Half<decltype(d8)> d8h;
-  const hn::Rebind<uint16_t, decltype(d8h)> d16;
+
+// Blends the whole chunks of one mask row over [px, count) with vectors of
+// tag d8 and returns the first pixel of the scalar tail. Everything derives
+// from d8, so the same body runs at the native width and at its half.
+template <bool kBlendSrcOver, class D8>
+static inline size_t MaskBlendChunks(D8 d8, uint32_t opacity_src,
+                                     uint8_t* HWY_RESTRICT dst_row,
+                                     const uint8_t* HWY_RESTRICT mask_row,
+                                     size_t px, size_t count) {
+  const hn::Half<D8> d8h;
+  const hn::Rebind<uint16_t, hn::Half<D8>> d16;
   const hn::CappedTag<uint8_t, 4> d4;  // one 128-bit lane's worth of mask bytes
-  const size_t vl = hn::Lanes(d8);
-  const size_t group = vl / 4;  // pixels per iteration
+  const size_t group = hn::Lanes(d8) / 4;  // pixels per iteration
   const auto mask_idx =
       hn::And(hn::ShiftRight<2>(hn::Iota(d8, 0)), hn::Set(d8, uint8_t{3}));
 
   // Paint alpha folded into the color (RoundMul(c, 255) == c keeps the
   // identity step free); the mask stays the raw coverage.
   alignas(HWY_MAX_BYTES) uint8_t color_bytes[HWY_MAX_BYTES];
-  const uint32_t opacity_src =
-      alpha == 255
-          ? src_pm
-          : PMColorMul(src_pm, ColorSetARGB(alpha, alpha, alpha, alpha));
   FillSrcBytes(color_bytes, opacity_src, group);
   const auto color8 = hn::LoadU(d8, color_bytes);
   const auto color_lo = hn::PromoteTo(d16, hn::LowerHalf(d8h, color8));
@@ -1947,7 +1946,6 @@ static void MaskRunKernelT(uint8_t* HWY_RESTRICT dst_row,
   const auto scale_hi =
       hn::Sub(k255, hn::PromoteTo(d16, hn::UpperHalf(d8h, sa8)));
 
-  size_t px = 0;
   for (; px + group <= count; px += group) {
     // The table vector, one lane's mask bytes per 128-bit lane.
     alignas(HWY_MAX_BYTES) uint8_t mask_buf[HWY_MAX_BYTES];
@@ -1976,6 +1974,47 @@ static void MaskRunKernelT(uint8_t* HWY_RESTRICT dst_row,
       const auto r8 =
           hn::Combine(d8, hn::TruncateTo(d8h, r_hi), hn::TruncateTo(d8h, r_lo));
       hn::StoreU(r8, d8, dst_row + px * 4);
+    }
+  }
+  return px;
+}
+
+template <bool kBlendSrcOver>
+static void MaskRunKernelT(uint8_t* HWY_RESTRICT dst_row,
+                           const uint8_t* HWY_RESTRICT mask_row, size_t count,
+                           uint32_t src_pm, uint32_t alpha) {
+  const hn::ScalableTag<uint8_t> d8;
+  // Paint alpha folded into the color (RoundMul(c, 255) == c keeps the
+  // identity step free); the mask stays the raw coverage.
+  const uint32_t opacity_src =
+      alpha == 255
+          ? src_pm
+          : PMColorMul(src_pm, ColorSetARGB(alpha, alpha, alpha, alpha));
+  size_t px = 0;
+  // Each pass only runs when at least one of its chunks is left, so a shorter
+  // row never pays for a pass that would blend nothing.
+  if (count >= hn::Lanes(d8) / 4) {
+    px = MaskBlendChunks<kBlendSrcOver>(d8, opacity_src, dst_row, mask_row,
+                                        px, count);
+  }
+  // A glyph row is usually narrower than one native vector (8-15 pixels at
+  // 512 bits), which would otherwise go through the scalar tail pixel by
+  // pixel. Narrowing passes - half width, then at 512 bits quarter width -
+  // leave at most a 128-bit vector's worth of pixels to the scalar tail on
+  // every target. At 128 bits and below there is nothing narrower than the
+  // lane-local table lookup, so those targets keep the single pass.
+  if constexpr (HWY_MAX_BYTES >= 32) {
+    const hn::Half<decltype(d8)> d8h;
+    if (count - px >= hn::Lanes(d8h) / 4) {
+      px = MaskBlendChunks<kBlendSrcOver>(d8h, opacity_src, dst_row, mask_row,
+                                          px, count);
+    }
+  }
+  if constexpr (HWY_MAX_BYTES >= 64) {
+    const hn::Half<hn::Half<decltype(d8)>> d8q;
+    if (count - px >= hn::Lanes(d8q) / 4) {
+      px = MaskBlendChunks<kBlendSrcOver>(d8q, opacity_src, dst_row, mask_row,
+                                          px, count);
     }
   }
   uint32_t* dst32 = reinterpret_cast<uint32_t*>(dst_row);
