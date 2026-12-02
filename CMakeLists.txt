@@ -220,6 +220,15 @@ if(${SKITY_SW_ACCEL})
     # The exported runtime switch lives in sw_accel_switch.cc on the skity
     # target instead.
     target_compile_definitions(skity_sw_accel PRIVATE SKITY_HIDE_CXX_API=1)
+    # Highway asks for the `evex512` target feature on Clang >= 18, but Clang
+    # older than 19 does not know it: it reports "unsupported 'evex512' in the
+    # 'target' attribute string; 'target' attribute ignored" and drops the
+    # whole attribute, which then breaks the inline-asm `v` constraints in the
+    # AVX3 blocks. Use Highway's override hook so the feature is not requested.
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND
+       CMAKE_CXX_COMPILER_VERSION VERSION_LESS 19)
+      target_compile_definitions(skity_sw_accel PRIVATE HWY_HAVE_EVEX512=0)
+    endif()
     # clang-cl also sets MSVC, but it compiles each target copy at its own
     # ISA through per-function target attributes, so the workaround below is
     # for the MSVC compiler only: under clang-cl the AVX2 copy measured
