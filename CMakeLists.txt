@@ -109,6 +109,7 @@ else()
 endif()
 
 # public header include
+target_compile_definitions(skity PRIVATE SKITY_IMPLEMENTATION=1)
 target_include_directories(skity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_include_directories(skity PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 set_property(TARGET skity PROPERTY CXX_STANDARD 17)
@@ -211,14 +212,14 @@ if(${SKITY_SW_ACCEL})
     if(NOT MSVC)
       target_compile_options(skity_sw_accel PRIVATE -fvisibility=hidden)
     endif()
-    if(${SKITY_UNIFIED_LIB})
-      # Same export policy as the skity target in the unified shape: only
-      # the skity_* C ABI may be exported. SW_ACCEL_API reuses SKITY_API,
-      # which must expand to nothing here as well, otherwise MSVC unified
-      # builds export the two C++ runtime-switch symbols from libskity.dll
-      # (GCC unified builds are already covered by the version script).
-      target_compile_definitions(skity_sw_accel PRIVATE SKITY_HIDE_CXX_API=1)
-    endif()
+    # skity_sw_accel is a static archive linked into skity.dll (and directly
+    # into internal test/bench binaries). Neutralize SKITY_API here so it
+    # neither exports symbols from test binaries (or from libskity.dll in
+    # SKITY_UNIFIED_LIB builds) nor marks internal skity calls like
+    # ColorToPMColor as dllimport when linked into skity.dll itself (LNK4217).
+    # The exported runtime switch lives in sw_accel_switch.cc on the skity
+    # target instead.
+    target_compile_definitions(skity_sw_accel PRIVATE SKITY_HIDE_CXX_API=1)
     # clang-cl also sets MSVC, but it compiles each target copy at its own
     # ISA through per-function target attributes, so the workaround below is
     # for the MSVC compiler only: under clang-cl the AVX2 copy measured
