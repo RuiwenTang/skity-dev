@@ -23,6 +23,17 @@
 #include "src/graphic/color_priv.hpp"
 #include "src/render/sw/accel/sw_accel.hpp"
 
+// Lambdas inside a target region do not inherit Highway's per-target
+// attribute under clang (Highway's README: "Lambda functions currently
+// require HWY_ATTR before their opening brace"). GCC's #pragma GCC target
+// region already covers them and older GCC misplaces the attribute on
+// lambdas, so it stays clang-only; MSVC and NEON expand HWY_ATTR to nothing.
+#if HWY_COMPILER_CLANG
+#define SKITY_LAMBDA_ATTR HWY_ATTR
+#else
+#define SKITY_LAMBDA_ATTR
+#endif
+
 HWY_BEFORE_NAMESPACE();
 
 namespace skity {
@@ -227,7 +238,7 @@ static void SolidRunCoeffKernel(uint8_t* HWY_RESTRICT dst, size_t count,
     const auto d_lo = hn::PromoteTo(d16, hn::LowerHalf(d8h, d8v));
     const auto d_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, d8v));
     const auto term_add = [&](const auto& src16, const auto& dst16,
-                              const auto& da16) {
+                              const auto& da16) SKITY_LAMBDA_ATTR {
       return hn::Add(RoundMul(src16, TermScale<SRC>(d16, da16, sa)),
                      RoundMul(dst16, TermScale<DST>(d16, da16, sa)));
     };
@@ -370,7 +381,7 @@ static void SolidWeightedSumKernel(uint8_t* HWY_RESTRICT dst, size_t count,
   FillSrcBytes(src_bytes, src_pm, vl / 4);
 
   const auto weighted = [&](const auto& s32, const auto& d32v,
-                            const auto& da32) {
+                            const auto& da32) SKITY_LAMBDA_ATTR {
     const auto inv_da32 = hn::Sub(k255, da32);
     if constexpr (MODE == BlendMode::kSrcATop) {
       // r = s * da + d * (255 - sa)
@@ -689,10 +700,11 @@ static void AdvancedRunKernelT(uint8_t* HWY_RESTRICT dst, size_t count,
         af = hn::IfThenElse(hn::Eq(daf, hn::Zero(df32)), saf, af);
       }
 
-      const auto quantize = [&](const hn::Vec<decltype(df32)> v) {
-        const auto clamped = hn::Min(kOne, hn::Max(hn::Zero(df32), v));
-        return hn::ConvertTo(du32, hn::Add(hn::Mul(clamped, k255f), kHalf));
-      };
+      const auto quantize =
+          [&](const hn::Vec<decltype(df32)> v) SKITY_LAMBDA_ATTR {
+            const auto clamped = hn::Min(kOne, hn::Max(hn::Zero(df32), v));
+            return hn::ConvertTo(du32, hn::Add(hn::Mul(clamped, k255f), kHalf));
+          };
       const auto qc = quantize(rf);
       const auto qa = quantize(af);
       const auto out8 = hn::IfThenElse(alpha_lanes, hn::TruncateTo(df8, qa),
@@ -1272,7 +1284,8 @@ static void VariableCoeffRunT(uint8_t* HWY_RESTRICT dst,
       da_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, da8));
     }
     const auto term_add = [&](const auto& src16, const auto& dst16,
-                              const auto& sa16, const auto& da16) {
+                              const auto& sa16,
+                              const auto& da16) SKITY_LAMBDA_ATTR {
       return hn::Add(RoundMul(src16, VarTermScale<SRC>(d16, da16, sa16)),
                      RoundMul(dst16, VarTermScale<DST>(d16, da16, sa16)));
     };
@@ -1383,10 +1396,11 @@ static void VariableAdvancedRunT(uint8_t* HWY_RESTRICT dst,
         af = hn::IfThenElse(hn::Eq(daf, hn::Zero(df32)), saf, af);
       }
 
-      const auto quantize = [&](const hn::Vec<decltype(df32)> v) {
-        const auto clamped = hn::Min(kOne, hn::Max(hn::Zero(df32), v));
-        return hn::ConvertTo(du32, hn::Add(hn::Mul(clamped, k255f), kHalf));
-      };
+      const auto quantize =
+          [&](const hn::Vec<decltype(df32)> v) SKITY_LAMBDA_ATTR {
+            const auto clamped = hn::Min(kOne, hn::Max(hn::Zero(df32), v));
+            return hn::ConvertTo(du32, hn::Add(hn::Mul(clamped, k255f), kHalf));
+          };
       const auto qc = quantize(rf);
       const auto qa = quantize(af);
       const auto out8 = hn::IfThenElse(alpha_lanes, hn::TruncateTo(df8, qa),
