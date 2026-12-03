@@ -30,6 +30,15 @@ class Bitmap;
 class SWSpanBrush;
 class SWRaster;
 
+// Resolved shader description for one glyph-mask run (gradient or image
+// fill, color filter included): defined in sw_canvas.cc under
+// SKITY_SW_ACCEL, opaque here so the mask task and blend entry points stay
+// compilable without the accelerator. Holds its own backing storage (stop
+// table, segment tables, LUT, pixmap, color filter) - deferred tasks may
+// blend on another thread long after the drawing thread's per-thread
+// gradient cache or stack descriptors are gone.
+struct GlyphShaderPlan;
+
 class SWCanvas : public Canvas {
   struct State {
     // The resolved raster clip of this save state (run-encoded antialiased
@@ -204,11 +213,19 @@ class SWCanvas : public Canvas {
   // the surface edges): the run-encoded clip composes its coverage into the
   // mask per row when present, otherwise the window blends as one rect.
   // Shared by the immediate glyph path and deferred glyph-mask tasks.
-  void BlendGlyphMaskWindow(const uint8_t* mask, size_t stride, int32_t x,
-                            int32_t y, int32_t width, int32_t height,
-                            PMColor color_pm, uint8_t global_alpha,
-                            BlendMode blend,
-                            std::shared_ptr<const RasterClip> const& clip);
+  // shader_plan null = solid color_pm; non-null = gradient / image colors
+  // (color_pm / global_alpha ignored).
+  void BlendGlyphMaskWindow(
+      const uint8_t* mask, size_t stride, int32_t x, int32_t y, int32_t width,
+      int32_t height, PMColor color_pm, uint8_t global_alpha, BlendMode blend,
+      std::shared_ptr<const RasterClip> const& clip,
+      std::shared_ptr<const GlyphShaderPlan> const& shader_plan = {});
+
+  // Resolves a shader / color-filter descriptor into the deferred-safe glyph
+  // plan (see GlyphShaderPlan). Returns null when the configuration keeps
+  // the path pipeline. Defined under SKITY_SW_ACCEL; always null otherwise.
+  std::shared_ptr<const GlyphShaderPlan> MakeGlyphShaderPlan(
+      BrushDescriptor const& descriptor);
 
   // One deferred blend of a captured draw. Tasks are pairwise disjoint in
   // pixels (a capture intersecting a pending task flushes the batch first),
@@ -245,7 +262,9 @@ class SWCanvas : public Canvas {
 
   // Deferred A8 glyph mask blend. mask points into a process-wide atlas
   // page (pages are never freed and an entry is immutable once written), so
-  // the raw pointer stays valid until the task blends.
+  // the raw pointer stays valid until the task blends. shader_plan is null
+  // for solid fills (color_pm / global_alpha carry the folded color); a
+  // non-null plan overrides them with per-pixel gradient / image colors.
   struct GlyphMaskTask {
     const uint8_t* mask = nullptr;
     size_t stride = 0;
@@ -257,6 +276,7 @@ class SWCanvas : public Canvas {
     uint8_t global_alpha = 255;
     BlendMode blend = BlendMode::kSrcOver;
     std::shared_ptr<const RasterClip> clip;
+    std::shared_ptr<const GlyphShaderPlan> shader_plan;
   };
 
   struct PendingTask {
@@ -284,8 +304,8 @@ class SWCanvas : public Canvas {
 
   void CaptureGlyphMask(const uint8_t* mask, size_t stride, int32_t x,
                         int32_t y, int32_t width, int32_t height,
-                        PMColor color_pm, uint8_t global_alpha,
-                        BlendMode blend);
+                        PMColor color_pm, uint8_t global_alpha, BlendMode blend,
+                        std::shared_ptr<const GlyphShaderPlan> shader_plan);
 
   // Adds the just-pushed task's index to every row band its bounds span
   // (see pending_bands_).

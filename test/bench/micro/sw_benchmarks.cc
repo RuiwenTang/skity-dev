@@ -653,6 +653,101 @@ static void BM_SWDrawTextBlobFill(benchmark::State& state) {
 }
 BENCHMARK(BM_SWDrawTextBlobFill)->Unit(benchmark::kMicrosecond);
 
+// Text filled with a gradient / image shader or a color filter: the accel
+// arm rides the glyph atlas masks with a GlyphShaderPlan (per-pixel fetch
+// under the mask coverage) or the folded constant, the legacy arm renders
+// the same paints through the path pipeline.
+static void RunTextBlobGradientScene(benchmark::State& state) {
+  skity::Bitmap bitmap(1000, 800, skity::AlphaType::kPremul_AlphaType);
+  auto canvas = skity::Canvas::MakeSoftwareCanvas(&bitmap);
+  auto typeface = skity::Typeface::GetDefaultTypeface();
+  if (typeface == nullptr) {
+    state.SkipWithError("no default typeface on this host");
+    return;
+  }
+
+  skity::Paint paint;
+  paint.SetTypeface(typeface);
+  paint.SetTextSize(24.f);
+  paint.SetAntiAlias(true);
+  skity::Point pts[] = {{20.f, 40.f, 0.f, 1.f}, {900.f, 700.f, 0.f, 1.f}};
+  skity::Vec4 colors[] = {
+      skity::Vec4{0.95f, 0.05f, 0.15f, 1.f},
+      skity::Vec4{0.05f, 0.85f, 0.35f, 1.f},
+      skity::Vec4{0.15f, 0.25f, 0.95f, 1.f},
+  };
+  paint.SetShader(skity::Shader::MakeLinear(pts, colors, nullptr, 3,
+                                            skity::TileMode::kClamp, 0));
+
+  skity::TextBlobBuilder builder;
+  auto blob =
+      builder.BuildTextBlob("Hello software renderer, bench 0123", paint);
+  if (!blob) {
+    state.SkipWithError("text blob build failed");
+    return;
+  }
+
+  for (auto _ : state) {
+    canvas->DrawTextBlob(blob.get(), 20.f, 64.f, paint);
+  }
+}
+
+static void BM_SWDrawTextBlobGradient(benchmark::State& state) {
+  RunTextBlobGradientScene(state);
+}
+BENCHMARK(BM_SWDrawTextBlobGradient)->Unit(benchmark::kMicrosecond);
+
+#ifdef SKITY_SW_ACCEL
+static void BM_SWDrawTextBlobGradientLegacy(benchmark::State& state) {
+  AccelToggle toggle(false);
+  RunTextBlobGradientScene(state);
+}
+BENCHMARK(BM_SWDrawTextBlobGradientLegacy)->Unit(benchmark::kMicrosecond);
+#endif
+
+static void RunTextBlobColorFilterScene(benchmark::State& state) {
+  skity::Bitmap bitmap(1000, 800, skity::AlphaType::kPremul_AlphaType);
+  auto canvas = skity::Canvas::MakeSoftwareCanvas(&bitmap);
+  auto typeface = skity::Typeface::GetDefaultTypeface();
+  if (typeface == nullptr) {
+    state.SkipWithError("no default typeface on this host");
+    return;
+  }
+
+  skity::Paint paint;
+  paint.SetTypeface(typeface);
+  paint.SetTextSize(24.f);
+  paint.SetAntiAlias(true);
+  paint.SetColor(skity::Color_BLACK);
+  paint.SetColorFilter(skity::ColorFilters::Blend(
+      skity::ColorSetARGB(255, 40, 200, 120), skity::BlendMode::kSrcOver));
+
+  skity::TextBlobBuilder builder;
+  auto blob =
+      builder.BuildTextBlob("Hello software renderer, bench 0123", paint);
+  if (!blob) {
+    state.SkipWithError("text blob build failed");
+    return;
+  }
+
+  for (auto _ : state) {
+    canvas->DrawTextBlob(blob.get(), 20.f, 64.f, paint);
+  }
+}
+
+static void BM_SWDrawTextBlobColorFilter(benchmark::State& state) {
+  RunTextBlobColorFilterScene(state);
+}
+BENCHMARK(BM_SWDrawTextBlobColorFilter)->Unit(benchmark::kMicrosecond);
+
+#ifdef SKITY_SW_ACCEL
+static void BM_SWDrawTextBlobColorFilterLegacy(benchmark::State& state) {
+  AccelToggle toggle(false);
+  RunTextBlobColorFilterScene(state);
+}
+BENCHMARK(BM_SWDrawTextBlobColorFilterLegacy)->Unit(benchmark::kMicrosecond);
+#endif
+
 class GradientSpanTest : public skity::GradientColorBrush {
  public:
   GradientSpanTest(skity::Shader::GradientInfo info,

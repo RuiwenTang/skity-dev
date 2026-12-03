@@ -189,6 +189,40 @@ class PixmapBrush : public SWSpanBrush {
 #endif
 };
 
+#ifdef SKITY_SW_ACCEL
+// Shared accelerator-parameter resolution, used by the accelerated brushes
+// and by SWCanvas's shader-filled glyph masks: turns one resolved shader
+// description into the POD draw params plus the caller-owned backing the
+// params point into. Both return false (params untouched) when the
+// configuration must keep the scalar path.
+
+// Gradient: fills params.m** from PointsToUnit(info, type) *
+// device_to_local, builds the segment tables into seg_start / seg_end, and
+// resolves the LUT. When a color filter is attached (or own_lut is set, for
+// deferred glyph plans that must outlive the per-thread LUT cache) the
+// opacity- and filter-folded 512 entries land in lut_store; otherwise
+// params.lut points straight into the per-thread cache.
+bool BuildGradientDrawParams(Shader::GradientInfo const& info,
+                             Shader::GradientType type,
+                             Matrix const& device_to_local, float global_alpha,
+                             ColorFilter* color_filter, bool dst_bgra,
+                             bool own_lut, sw_accel::GradientParams* params,
+                             std::vector<float>* seg_start,
+                             std::vector<float>* seg_end,
+                             std::vector<uint32_t>* lut_store);
+
+// Image: the PixmapBrush eligibility gate and params (texture formats,
+// offsets fit, finite transform, nearest/linear sampling, no color-space
+// transform, optional color filter). texture is the wrapped pixmap to draw
+// with; bitmap is the destination surface.
+bool BuildImageDrawParams(Bitmap* texture, Matrix const& points_to_unit,
+                          SamplingOptions const& sampling, TileMode x_tile,
+                          TileMode y_tile, float global_alpha,
+                          ColorFilter* color_filter, Bitmap* bitmap,
+                          std::shared_ptr<const ColorSpace> const& target_space,
+                          sw_accel::ImageParams* params);
+#endif
+
 }  // namespace skity
 
 #endif  // SRC_RENDER_SW_SW_SPAN_BRUSH_HPP

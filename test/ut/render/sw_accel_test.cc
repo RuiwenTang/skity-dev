@@ -1853,6 +1853,377 @@ TEST(SWAccel, TextCanvasAccelMatchesLegacy) {
   (void)differing;
 }
 
+namespace {
+
+// Text filled with a linear / radial gradient shader: the accel arm rides
+// the glyph mask path with a GlyphShaderPlan (per-pixel LUT colors under
+// the mask coverage, color-filtered run included), the off arm renders the
+// same paint through the legacy path pipeline.
+void DrawGradientTextScene(skity::Canvas* canvas) {
+  auto typeface = skity::Typeface::GetDefaultTypeface();
+  ASSERT_TRUE(typeface);
+  skity::Paint paint;
+  paint.SetTypeface(typeface);
+  paint.SetTextSize(24.f);
+  paint.SetAntiAlias(true);
+  auto blob =
+      skity::TextBlobBuilder().BuildTextBlob("Gradient glyphs 123", paint);
+  ASSERT_TRUE(blob);
+  skity::Point pts[] = {{4.f, 4.f, 0.f, 1.f}, {110.f, 64.f, 0.f, 1.f}};
+  const skity::Vec4 colors[] = {
+      skity::Vec4{0.95f, 0.05f, 0.15f, 1.f},
+      skity::Vec4{0.05f, 0.85f, 0.35f, 1.f},
+      skity::Vec4{0.15f, 0.25f, 0.95f, 1.f},
+  };
+  paint.SetShader(skity::Shader::MakeLinear(pts, colors, nullptr, 3,
+                                            skity::TileMode::kClamp, 0));
+  canvas->DrawTextBlob(blob.get(), 4.f, 26.f, paint);
+  // Translucent gradient text: the paint alpha folds at the color level.
+  paint.SetAlphaF(0.5f);
+  canvas->DrawTextBlob(blob.get(), 4.f, 52.f, paint);
+  paint.SetAlphaF(1.f);
+  // Gradient text under a run-encoded path clip.
+  skity::Path clip_path;
+  clip_path.MoveTo(0.f, 56.f);
+  clip_path.QuadTo(64.f, 36.f, 128.f, 56.f);
+  clip_path.Close();
+  canvas->Save();
+  canvas->ClipPath(clip_path, skity::Canvas::ClipOp::kIntersect);
+  canvas->DrawTextBlob(blob.get(), 4.f, 78.f, paint);
+  canvas->Restore();
+  // Gradient + color filter: the filter folds into the plan's LUT.
+  paint.SetColorFilter(skity::ColorFilters::Blend(
+      skity::ColorSetARGB(255, 60, 220, 140), skity::BlendMode::kMultiply));
+  canvas->DrawTextBlob(blob.get(), 4.f, 104.f, paint);
+  paint.SetColorFilter(nullptr);
+  // Radial gradient text (a second gradient type through the mask path).
+  paint.SetShader(skity::Shader::MakeRadial(skity::Point{60.f, 60.f, 0.f, 1.f},
+                                            70.f, colors, nullptr, 3,
+                                            skity::TileMode::kMirror, 0));
+  canvas->DrawTextBlob(blob.get(), 4.f, 130.f, paint);
+}
+
+// Text filled with an image shader: the accel arm's FillImageMask fetches
+// per pixel and meets the mask coverage; the chain is bit-exact with the
+// scalar sampler, so the arms must be pixel-identical.
+void DrawImageTextScene(skity::Canvas* canvas) {
+  auto typeface = skity::Typeface::GetDefaultTypeface();
+  ASSERT_TRUE(typeface);
+  skity::Bitmap texture(16, 16, skity::AlphaType::kPremul_AlphaType);
+  for (uint32_t y = 0; y < 16; y++) {
+    for (uint32_t x = 0; x < 16; x++) {
+      const uint32_t hash = (y * 16 + x) * 2654435761u;
+      const uint32_t alpha = 160 + (hash >> 28) % 96;
+      // Premul-legal texels: every channel stays within the alpha.
+      texture.SetPixel(x, y,
+                       skity::ColorSetARGB(alpha, (hash >> 8) % (alpha + 1),
+                                           (hash >> 16) % (alpha + 1),
+                                           (hash >> 4) % (alpha + 1)));
+    }
+  }
+  auto image = skity::Image::MakeImage(texture.GetPixmap());
+  ASSERT_TRUE(image);
+
+  skity::Paint paint;
+  paint.SetTypeface(typeface);
+  paint.SetTextSize(24.f);
+  paint.SetAntiAlias(true);
+  auto blob = skity::TextBlobBuilder().BuildTextBlob("Image glyphs", paint);
+  ASSERT_TRUE(blob);
+  const skity::SamplingOptions linear{skity::FilterMode::kLinear,
+                                      skity::MipmapMode::kNone};
+  paint.SetShader(skity::Shader::MakeShader(
+      image, linear, skity::TileMode::kRepeat, skity::TileMode::kMirror));
+  canvas->DrawTextBlob(blob.get(), 4.f, 26.f, paint);
+  paint.SetAlphaF(0.5f);
+  canvas->DrawTextBlob(blob.get(), 4.f, 52.f, paint);
+  paint.SetAlphaF(1.f);
+  skity::Path clip_path;
+  clip_path.MoveTo(0.f, 56.f);
+  clip_path.QuadTo(64.f, 36.f, 128.f, 56.f);
+  clip_path.Close();
+  canvas->Save();
+  canvas->ClipPath(clip_path, skity::Canvas::ClipOp::kIntersect);
+  canvas->DrawTextBlob(blob.get(), 4.f, 78.f, paint);
+  canvas->Restore();
+}
+
+// Solid text under color filters: the accel arm folds opacity + filter
+// into the mask constant (BrushH's exact order), which is bit-exact with
+// the legacy brush chain.
+void DrawColorFilterTextScene(skity::Canvas* canvas) {
+  auto typeface = skity::Typeface::GetDefaultTypeface();
+  ASSERT_TRUE(typeface);
+  skity::Paint paint;
+  paint.SetTypeface(typeface);
+  paint.SetTextSize(24.f);
+  paint.SetAntiAlias(true);
+  paint.SetColor(skity::Color_BLACK);
+  auto blob = skity::TextBlobBuilder().BuildTextBlob("Filtered glyphs", paint);
+  ASSERT_TRUE(blob);
+  // Blend color filter.
+  paint.SetColorFilter(skity::ColorFilters::Blend(
+      skity::ColorSetARGB(255, 40, 200, 120), skity::BlendMode::kSrcOver));
+  canvas->DrawTextBlob(blob.get(), 4.f, 26.f, paint);
+  // Matrix color filter + translucency (opacity folds before the filter).
+  const float matrix[20] = {0.9f, 0.1f, 0.0f, 0.0f, 0.05f,  //
+                            0.1f, 0.8f, 0.1f, 0.0f, 0.1f,   //
+                            0.0f, 0.2f, 0.7f, 0.0f, 0.2f,   //
+                            0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
+  paint.SetColorFilter(skity::ColorFilters::Matrix(matrix));
+  paint.SetAlphaF(0.6f);
+  canvas->DrawTextBlob(blob.get(), 4.f, 52.f, paint);
+  paint.SetAlphaF(1.f);
+  // Under a run-encoded path clip.
+  skity::Path clip_path;
+  clip_path.MoveTo(0.f, 56.f);
+  clip_path.QuadTo(64.f, 36.f, 128.f, 56.f);
+  clip_path.Close();
+  canvas->Save();
+  canvas->ClipPath(clip_path, skity::Canvas::ClipOp::kIntersect);
+  canvas->DrawTextBlob(blob.get(), 4.f, 78.f, paint);
+  canvas->Restore();
+  paint.SetColorFilter(nullptr);
+}
+
+}  // namespace
+
+// Canvas-level A/B for shader-filled text. The off arm renders through the
+// legacy path pipeline (unhinted outlines at the raw float positions) while
+// the accel arm rides the glyph atlas masks (hinted rasterizer, quantized
+// positions), so AA edges legitimately shift by a stem fraction; interiors
+// must still agree. Every pixel must match itself or a 3x3 neighbor within
+// 16 per channel - the measured mask-vs-path deltas after the neighborhood
+// search stay at 4, while a wrong color, a missing filter fold or a swapped
+// channel fails everywhere including interiors.
+void CompareTextArmsClose(const skity::Bitmap& legacy,
+                          const skity::Bitmap& accel, int32_t width,
+                          int32_t height, uint32_t background,
+                          int64_t min_painted) {
+  const uint32_t* lp = reinterpret_cast<const uint32_t*>(legacy.GetPixelAddr());
+  const uint32_t* ap = reinterpret_cast<const uint32_t*>(accel.GetPixelAddr());
+  int64_t painted = 0;
+  for (int32_t y = 0; y < height; y++) {
+    for (int32_t x = 0; x < width; x++) {
+      const size_t i = static_cast<size_t>(y) * width + x;
+      if (lp[i] != background) {
+        painted++;
+      }
+      if (lp[i] == ap[i]) {
+        continue;
+      }
+      int32_t best = 1 << 30;
+      for (int32_t dy = -1; dy <= 1 && best > 16; dy++) {
+        for (int32_t dx = -1; dx <= 1 && best > 16; dx++) {
+          const int32_t nx = x + dx;
+          const int32_t ny = y + dy;
+          if (nx < 0 || ny < 0 || nx >= width || ny >= height) {
+            continue;
+          }
+          const size_t ni = static_cast<size_t>(ny) * width + nx;
+          for (int shift = 0; shift < 32; shift += 8) {
+            const int32_t d = static_cast<int32_t>((lp[i] >> shift) & 0xff) -
+                              static_cast<int32_t>((ap[ni] >> shift) & 0xff);
+            best = std::min(best, d < 0 ? -d : d);
+          }
+        }
+      }
+      ASSERT_LE(best, 16) << "pixel " << i << " (x " << x << ", y " << y << ")"
+                          << std::hex << ": legacy " << lp[i] << " accel "
+                          << ap[i];
+    }
+  }
+  EXPECT_GT(painted, min_painted) << "the text scene did not paint";
+}
+
+TEST(SWAccel, GradientTextCanvasAccelMatchesLegacy) {
+  auto typeface = skity::Typeface::GetDefaultTypeface();
+  if (typeface == nullptr) {
+    GTEST_SKIP() << "no default typeface on this host";
+  }
+  constexpr int32_t kW = 128;
+  constexpr int32_t kH = 144;
+  const uint32_t background = skity::ColorSetARGB(255, 240, 240, 240);
+
+  // Record once and replay in playback scope: the accel arm captures the
+  // shader glyph runs as deferred GlyphShaderPlan tasks (band-parallel
+  // blending on worker threads reads the plan's owned LUT / stop tables)
+  // while the off arm defers the path-pipeline shape blends.
+  skity::PictureRecorder recorder;
+  recorder.BeginRecording(skity::Rect::MakeWH(kW, kH));
+  DrawGradientTextScene(recorder.GetRecordingCanvas());
+  auto dl = recorder.FinishRecording();
+
+  const auto replay = [&](skity::Bitmap* bitmap, bool accel_enabled) {
+    skity::sw_accel::SetEnabled(accel_enabled);
+    auto canvas = skity::Canvas::MakeSoftwareCanvas(bitmap);
+    canvas->DrawColor(background);
+    dl->Draw(canvas.get());
+  };
+  skity::Bitmap legacy(kW, kH, skity::AlphaType::kPremul_AlphaType);
+  skity::Bitmap accel(kW, kH, skity::AlphaType::kPremul_AlphaType);
+  skity::Bitmap legacy_bgra(kW, kH, skity::AlphaType::kPremul_AlphaType,
+                            skity::ColorType::kBGRA);
+  skity::Bitmap accel_bgra(kW, kH, skity::AlphaType::kPremul_AlphaType,
+                           skity::ColorType::kBGRA);
+  replay(&legacy, false);
+  replay(&accel, true);
+  replay(&legacy_bgra, false);
+  replay(&accel_bgra, true);
+  skity::sw_accel::SetEnabled(true);
+
+  CompareTextArmsClose(legacy, accel, kW, kH, background,
+                       static_cast<int64_t>(kW) * kH / 8);
+  CompareTextArmsClose(legacy_bgra, accel_bgra, kW, kH, background,
+                       static_cast<int64_t>(kW) * kH / 8);
+}
+
+TEST(SWAccel, ImageTextCanvasAccelMatchesLegacy) {
+  auto typeface = skity::Typeface::GetDefaultTypeface();
+  if (typeface == nullptr) {
+    GTEST_SKIP() << "no default typeface on this host";
+  }
+  constexpr int32_t kW = 128;
+  constexpr int32_t kH = 96;
+  const uint32_t background = skity::ColorSetARGB(255, 240, 240, 240);
+
+  skity::sw_accel::SetEnabled(false);
+  skity::Bitmap legacy(kW, kH, skity::AlphaType::kPremul_AlphaType);
+  auto legacy_canvas = skity::Canvas::MakeSoftwareCanvas(&legacy);
+  legacy_canvas->DrawColor(background);
+  DrawImageTextScene(legacy_canvas.get());
+  skity::sw_accel::SetEnabled(true);
+
+  skity::Bitmap accel(kW, kH, skity::AlphaType::kPremul_AlphaType);
+  auto accel_canvas = skity::Canvas::MakeSoftwareCanvas(&accel);
+  accel_canvas->DrawColor(background);
+  DrawImageTextScene(accel_canvas.get());
+
+  CompareTextArmsClose(legacy, accel, kW, kH, background,
+                       static_cast<int64_t>(kW) * kH / 8);
+}
+
+// Direct entry-point cross-check, bit-exact: an all-255 glyph mask must
+// reproduce FillGradientSpans / FillImageSpans on a full-coverage span of
+// the same geometry - both go through the same fetch kernels and the same
+// blend math, so any divergence in the mask staging is a bug. Partial masks
+// are covered bit-exactly by the Validate fuse (scalar twins).
+TEST(SWAccel, ShaderMaskFullCoverageMatchesSpanPath) {
+  uint32_t state = 0x27d4eb2fu;
+  constexpr int32_t kW = 40;
+  constexpr int32_t kH = 9;
+
+  // Gradients: random shapes through the shared test-generator, SrcOver (the
+  // fused span kernel vs the staged mask kernel) and one staged mode.
+  for (int round = 0; round < 24; round++) {
+    const TestGradient g = RandomGradient(state);
+    std::vector<float> seg_start, seg_end, colors;
+    std::vector<uint32_t> lut;
+    const skity::sw_accel::GradientParams p =
+        ToParams(g, &seg_start, &seg_end, &colors, &lut);
+    ASSERT_NE(nullptr, p.lut);
+    for (skity::BlendMode mode :
+         {skity::BlendMode::kSrcOver, skity::BlendMode::kDstOut}) {
+      std::vector<uint32_t> via_spans(kW * kH);
+      std::vector<uint32_t> via_mask(kW * kH);
+      for (size_t i = 0; i < via_spans.size(); i++) {
+        via_spans[i] = RandomColor(state);
+      }
+      via_mask = via_spans;
+      std::vector<Span> spans;
+      std::vector<uint8_t> mask(static_cast<size_t>(kW) * kH, 255);
+      for (int32_t y = 0; y < kH; y++) {
+        spans.push_back(Span{0, y, kW, 255});
+      }
+      ASSERT_TRUE(skity::sw_accel::FillGradientSpans(
+          p, mode, reinterpret_cast<uint8_t*>(via_spans.data()), kW * 4, kW, kH,
+          spans.data(), spans.size(), false));
+      ASSERT_TRUE(skity::sw_accel::FillGradientMask(
+          p, mode, reinterpret_cast<uint8_t*>(via_mask.data()), kW * 4, kW, kH,
+          0, 0, mask.data(), kW, kW, kH, false));
+      for (size_t i = 0; i < via_spans.size(); i++) {
+        ASSERT_EQ(via_spans[i], via_mask[i])
+            << "round " << round << " pixel " << i << std::hex << ": spans "
+            << via_spans[i] << " mask " << via_mask[i];
+      }
+    }
+  }
+
+  // Images: both textures / filters / tile pairs / orders through the
+  // shared params builder.
+  skity::Bitmap premul_tex(12, 9, skity::AlphaType::kPremul_AlphaType);
+  for (uint32_t y = 0; y < 9; y++) {
+    for (uint32_t x = 0; x < 12; x++) {
+      const uint32_t hash = NextRandom(state);
+      const uint32_t alpha = ((x * 7 + y * 5) % 8) * 36;
+      premul_tex.SetPixel(x, y,
+                          skity::ColorSetARGB(alpha, hash % (alpha + 1),
+                                              (hash >> 8) % (alpha + 1),
+                                              (hash >> 16) % (alpha + 1)));
+    }
+  }
+  const skity::TileMode tiles[] = {
+      skity::TileMode::kClamp, skity::TileMode::kRepeat,
+      skity::TileMode::kMirror, skity::TileMode::kDecal};
+  const float matrix[6] = {0.08f, 0.004f, -0.1f, 0.11f, 0.006f, -0.25f};
+  std::vector<Span> spans;
+  std::vector<uint8_t> mask(static_cast<size_t>(kW) * kH, 255);
+  for (int32_t y = 0; y < kH; y++) {
+    spans.push_back(Span{0, y, kW, 255});
+  }
+  for (skity::FilterMode filter :
+       {skity::FilterMode::kNearest, skity::FilterMode::kLinear}) {
+    for (int t = 0; t < 4; t++) {
+      const auto params = MakeImageParams(&premul_tex, matrix, tiles[t],
+                                          tiles[(t + 1) % 4], filter, 200);
+      for (skity::BlendMode mode :
+           {skity::BlendMode::kSrcOver, skity::BlendMode::kScreen}) {
+        std::vector<uint32_t> via_spans(kW * kH);
+        for (auto& px : via_spans) {
+          px = RandomColor(state);
+        }
+        std::vector<uint32_t> via_mask = via_spans;
+        ASSERT_TRUE(skity::sw_accel::FillImageSpans(
+            params, mode, reinterpret_cast<uint8_t*>(via_spans.data()), kW * 4,
+            kW, kH, spans.data(), spans.size()));
+        ASSERT_TRUE(skity::sw_accel::FillImageMask(
+            params, mode, reinterpret_cast<uint8_t*>(via_mask.data()), kW * 4,
+            kW, kH, 0, 0, mask.data(), kW, kW, kH));
+        for (size_t i = 0; i < via_spans.size(); i++) {
+          ASSERT_EQ(via_spans[i], via_mask[i])
+              << "pixel " << i << std::hex << ": spans " << via_spans[i]
+              << " mask " << via_mask[i];
+        }
+      }
+    }
+  }
+}
+
+TEST(SWAccel, ColorFilterTextCanvasAccelMatchesLegacy) {
+  auto typeface = skity::Typeface::GetDefaultTypeface();
+  if (typeface == nullptr) {
+    GTEST_SKIP() << "no default typeface on this host";
+  }
+  constexpr int32_t kW = 128;
+  constexpr int32_t kH = 96;
+  const uint32_t background = skity::ColorSetARGB(255, 240, 240, 240);
+
+  skity::sw_accel::SetEnabled(false);
+  skity::Bitmap legacy(kW, kH, skity::AlphaType::kPremul_AlphaType);
+  auto legacy_canvas = skity::Canvas::MakeSoftwareCanvas(&legacy);
+  legacy_canvas->DrawColor(background);
+  DrawColorFilterTextScene(legacy_canvas.get());
+  skity::sw_accel::SetEnabled(true);
+
+  skity::Bitmap accel(kW, kH, skity::AlphaType::kPremul_AlphaType);
+  auto accel_canvas = skity::Canvas::MakeSoftwareCanvas(&accel);
+  accel_canvas->DrawColor(background);
+  DrawColorFilterTextScene(accel_canvas.get());
+
+  CompareTextArmsClose(legacy, accel, kW, kH, background,
+                       static_cast<int64_t>(kW) * kH / 8);
+}
+
 // ---------------------------------------------------------------------------
 // #1: Non-SrcOver write-side partial coverage (Solid / Gradient / Mask)
 // ---------------------------------------------------------------------------

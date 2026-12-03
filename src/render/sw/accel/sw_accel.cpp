@@ -74,6 +74,7 @@ HWY_EXPORT(GradientRunConicalStripSrcOverKernel);
 
 HWY_EXPORT(VariableRunSrcOverKernel);
 HWY_EXPORT(VariableRunSrcOverCoverKernel);
+HWY_EXPORT(VariableRunSrcOverMaskKernel);
 HWY_EXPORT(ApplyCoverRunKernel);
 HWY_EXPORT(PrepareBlitRowKernel);
 HWY_EXPORT(VariableRunDstOverKernel);
@@ -169,6 +170,8 @@ GradientKernelFn SelectGradientKernel(const GradientParams& params,
 using VariableKernelFn = void (*)(uint8_t*, const uint8_t*, size_t);
 using VariableCoverKernelFn = void (*)(uint8_t*, const uint8_t*, size_t,
                                        uint32_t);
+using VariableMaskKernelFn = void (*)(uint8_t*, const uint8_t*, const uint8_t*,
+                                      size_t);
 using ApplyCoverFn = void (*)(uint8_t*, const uint8_t*, size_t, uint32_t);
 using PrepareBlitRowFn = void (*)(uint8_t*, const uint8_t*, size_t, bool,
                                   uint32_t, uint32_t);
@@ -819,6 +822,7 @@ bool ValidateGradients();
 bool ValidateGradientModes();
 bool ValidateStackBlur();
 bool ValidateCoverageOps();
+bool ValidateShaderMasks();
 
 void ValidateOnce() {
   // Same deterministic pattern shape as the unit tests: rows longer than a
@@ -1004,7 +1008,7 @@ void ValidateOnce() {
   // back to the scalar path for the whole process.
   if (!ValidateGradients() || !ValidateImages() || !ValidateMasks() ||
       !ValidateGradientModes() || !ValidateStackBlur() ||
-      !ValidateCoverageOps()) {
+      !ValidateCoverageOps() || !ValidateShaderMasks()) {
     return;
   }
   g_available = true;
@@ -1623,6 +1627,49 @@ void BlendStagedChunk(BlendMode mode, uint8_t* dst, const uint8_t* src,
     variable(reinterpret_cast<uint8_t*>(blended), src, n);
   }
   apply_cover(dst, reinterpret_cast<const uint8_t*>(blended), n, cover);
+}
+
+// BlendStagedChunk's glyph-mask twin: a fetched variable-source row meets a
+// per-pixel A8 mask (write-side coverage) instead of a constant cover. kSrc
+// interpolates toward the fetched row directly; kSrcOver runs the fused
+// mask kernel; every other mode stages the blend into a copy of dst and
+// interpolates that, mirroring BlendMaskRect's staged arm.
+void BlendStagedMaskChunk(BlendMode mode, uint8_t* dst, const uint8_t* src,
+                          const uint8_t* mask_row, size_t n,
+                          VariableKernelFn variable,
+                          VariableMaskKernelFn var_src_over_mask,
+                          ApplyMaskFn apply_mask, bool dst_bgra) {
+  if (mode == BlendMode::kSrc) {
+    apply_mask(dst, src, mask_row, n);
+    return;
+  }
+  if (mode == BlendMode::kSrcOver) {
+    var_src_over_mask(dst, src, mask_row, n);
+    return;
+  }
+  if (mode == BlendMode::kClear) {
+    alignas(64) uint32_t zeros[kStagedChunk] = {};
+    apply_mask(dst, reinterpret_cast<const uint8_t*>(zeros), mask_row, n);
+    return;
+  }
+  const bool hsl = mode >= BlendMode::kHue;
+  alignas(64) uint32_t blended[kStagedChunk];
+  memcpy(blended, dst, n * 4);
+  if (hsl) {
+    uint32_t* dst32 = reinterpret_cast<uint32_t*>(blended);
+    const uint32_t* src32 = reinterpret_cast<const uint32_t*>(src);
+    for (size_t k = 0; k < n; k++) {
+      // blended[] feeds the mask interpolation (lane-symmetric), so it stays
+      // in the destination's word order.
+      dst32[k] = PMColorToMemWord(
+          PorterDuffBlend(MemWordToPMColor(src32[k], dst_bgra),
+                          MemWordToPMColor(dst32[k], dst_bgra), mode),
+          dst_bgra);
+    }
+  } else {
+    variable(reinterpret_cast<uint8_t*>(blended), src, n);
+  }
+  apply_mask(dst, reinterpret_cast<const uint8_t*>(blended), mask_row, n);
 }
 
 }  // namespace
@@ -2442,6 +2489,464 @@ bool BlendMaskRect(BlendMode mode, uint32_t src_pm, uint8_t global_alpha,
     mask += mask_stride;
   }
   return true;
+}
+
+namespace {
+
+// LUT fetch mirroring GradientRunKernelT's addressing bit-exactly (snap and
+// tile remap order, truncating index convert, rounded frac8, signed-delta
+// wrap-around lerp, paint-alpha fold), so the scalar arm of FillGradientMask
+// and its Validate() probe agree with the dispatched kernels to the bit.
+uint32_t FetchGradientLUTWord(const GradientParams& p, float t) {
+  const float kEps = 1.0f / (1 << 12);
+  t = std::abs(t) <= kEps ? 0.f : t;
+  t = std::abs(t - 1.f) <= kEps ? 1.f : t;
+  if (p.tile_mode == static_cast<int32_t>(TileMode::kDecal)) {
+    if (t < 0.f || t >= 1.f) {
+      return 0;
+    }
+  } else if (p.tile_mode == static_cast<int32_t>(TileMode::kClamp)) {
+    t = std::min(1.f, std::max(0.f, t));
+  } else if (p.tile_mode == static_cast<int32_t>(TileMode::kRepeat)) {
+    t = t - std::floor(t);
+  } else {  // kMirror (kDecal kept t through the fall-through).
+    const float t1 = t - 1;
+    const float t2 = t1 - 2 * std::floor(t1 * 0.5f) - 1;
+    t = std::abs(t2);
+  }
+  const float u = t * static_cast<float>(p.lut_entries - 1);
+  const uint32_t i0 = std::min(std::max(static_cast<uint32_t>(u), 0u),
+                               static_cast<uint32_t>(p.lut_entries - 1));
+  const float frac_f = u - static_cast<float>(i0);
+  const uint32_t frac8 =
+      std::min(static_cast<uint32_t>(frac_f * 256.f + 0.5f), 255u);
+  const uint32_t c0 = p.lut[i0];
+  const uint32_t c1 =
+      p.lut[i0 + 1 == static_cast<uint32_t>(p.lut_entries) ? i0 : i0 + 1];
+  uint32_t out = 0;
+  for (int ch = 0; ch < 4; ch++) {
+    const uint32_t c0v = (c0 >> (ch * 8)) & 0xff;
+    const int delta =
+        static_cast<int>((c1 >> (ch * 8)) & 0xff) - static_cast<int>(c0v);
+    // The kernel's u16 wrap-around product + arithmetic shift; only the low
+    // byte of the wrapped intermediate matters, so int here is exact.
+    const int scaled =
+        (static_cast<int16_t>(
+             static_cast<uint16_t>(delta * static_cast<int>(frac8)) + 128u) >>
+         8);
+    uint16_t w = static_cast<uint16_t>(c0v + scaled);
+    if (p.global_alpha != 255) {
+      const uint32_t v = static_cast<uint32_t>(w) * p.global_alpha;
+      w = static_cast<uint16_t>((v + 128 + ((v + 128) >> 8)) >> 8);
+    }
+    out |= static_cast<uint32_t>(w & 0xff) << (ch * 8);
+  }
+  return out;
+}
+
+// Clips the glyph rect to the surface and shifts the mask along; shared by
+// the shader mask entry points (same contract as BlendMaskRect).
+struct MaskRectClip {
+  int32_t x0, y0, x1, y1;
+  const uint8_t* mask;
+  bool empty() const { return x0 >= x1 || y0 >= y1; }
+};
+
+MaskRectClip ClipMaskRect(int32_t x, int32_t y, const uint8_t* mask,
+                          size_t mask_stride, int32_t width, int32_t height,
+                          int32_t dst_width, int32_t dst_height) {
+  MaskRectClip c;
+  c.x0 = std::max(x, 0);
+  c.y0 = std::max(y, 0);
+  c.x1 = std::min(x + width, dst_width);
+  c.y1 = std::min(y + height, dst_height);
+  c.mask = mask + static_cast<size_t>(c.y0 - y) * mask_stride +
+           static_cast<size_t>(c.x0 - x);
+  return c;
+}
+
+// Scalar twin of FillGradientMask: the legacy glyph-mask chain with LUT
+// colors. Runs when the SIMD fuse is unavailable (a deferred glyph task has
+// no legacy re-render) and serves as the Validate() known answer.
+void BlendGradientMaskReference(const GradientParams& p, BlendMode mode,
+                                uint8_t* dst_base, size_t row_bytes,
+                                int32_t dst_width, int32_t dst_height,
+                                int32_t x, int32_t y, const uint8_t* mask,
+                                size_t mask_stride, int32_t width,
+                                int32_t height, bool dst_bgra) {
+  MaskRectClip c = ClipMaskRect(x, y, mask, mask_stride, width, height,
+                                dst_width, dst_height);
+  if (c.empty()) {
+    return;
+  }
+  if (mode == BlendMode::kDst) {
+    return;
+  }
+  for (int32_t row = c.y0; row < c.y1; row++) {
+    uint32_t* dst32 = reinterpret_cast<uint32_t*>(
+        dst_base + static_cast<size_t>(row) * row_bytes +
+        static_cast<size_t>(c.x0) * 4);
+    for (int32_t i = 0; i < c.x1 - c.x0; i++) {
+      const float t = ReferenceGradientT(p, c.x0 + i, row);
+      const uint32_t word = std::isnan(t) ? 0u : FetchGradientLUTWord(p, t);
+      dst32[i] = ReferenceBlend(mode, MemWordToPMColor(word, dst_bgra),
+                                dst32[i], c.mask[i], dst_bgra);
+    }
+    c.mask += mask_stride;
+  }
+}
+
+// Scalar twin of FillImageMask: PixmapBrush color chain (sample, premul,
+// paint alpha, color filter) under the glyph mask's write-side coverage.
+void BlendImageMaskReference(const ImageParams& p, BlendMode mode,
+                             uint8_t* dst_base, size_t row_bytes,
+                             int32_t dst_width, int32_t dst_height, int32_t x,
+                             int32_t y, const uint8_t* mask, size_t mask_stride,
+                             int32_t width, int32_t height, bool dst_bgra) {
+  MaskRectClip c = ClipMaskRect(x, y, mask, mask_stride, width, height,
+                                dst_width, dst_height);
+  if (c.empty() || mode == BlendMode::kDst) {
+    return;
+  }
+  const bool mixed = (p.tex_bgra != 0) != dst_bgra;
+  const uint32_t opacity = ColorSetARGB(p.global_alpha, p.global_alpha,
+                                        p.global_alpha, p.global_alpha);
+  for (int32_t row = c.y0; row < c.y1; row++) {
+    uint32_t* dst32 = reinterpret_cast<uint32_t*>(
+        dst_base + static_cast<size_t>(row) * row_bytes +
+        static_cast<size_t>(c.x0) * 4);
+    for (int32_t i = 0; i < c.x1 - c.x0; i++) {
+      uint32_t src_mem = ReferenceImageColor(p, c.x0 + i, row);
+      if (mixed) {
+        src_mem = PMColorSwapRB(src_mem);
+      }
+      uint32_t src_pm = MemWordToPMColor(src_mem, dst_bgra);
+      if (p.global_alpha != 255) {
+        src_pm = PMColorMul(src_pm, opacity);
+      }
+      if (p.color_filter.kind == ColorFilterKind::kBlend) {
+        src_pm = PorterDuffBlend(p.color_filter.blend_color_pm, src_pm,
+                                 p.color_filter.blend_mode);
+      } else if (p.color_filter.kind == ColorFilterKind::kCallback) {
+        uint32_t word = PMColorToMemWord(src_pm, dst_bgra);
+        p.color_filter.callback(&word, 1, p.color_filter.callback_ctx);
+        src_pm = MemWordToPMColor(word, dst_bgra);
+      }
+      dst32[i] = ReferenceBlend(mode, src_pm, dst32[i], c.mask[i], dst_bgra);
+    }
+    c.mask += mask_stride;
+  }
+}
+
+// Core row loops of FillGradientMask / FillImageMask: the dispatched
+// kernels run directly, with NO Available() call - ValidateOnce drives these
+// through its probes, and Available() re-enters the pending call_once
+// (deadlock). The public entry points own the availability fallback.
+bool RunGradientMaskRows(const GradientParams& params, BlendMode mode,
+                         uint8_t* dst_base, size_t row_bytes, int32_t dst_width,
+                         int32_t dst_height, int32_t x, int32_t y,
+                         const uint8_t* mask, size_t mask_stride, int32_t width,
+                         int32_t height, bool dst_bgra) {
+  GradientKernelFn fetch_kernel = SelectGradientKernel(params, BlendMode::kSrc);
+  if (fetch_kernel == nullptr) {
+    return false;
+  }
+  VariableKernelFn variable = nullptr;
+  const bool hsl = mode >= BlendMode::kHue;
+  if (mode != BlendMode::kClear && mode != BlendMode::kSrc &&
+      mode != BlendMode::kSrcOver && !hsl) {
+    variable = SelectVariableKernel(mode);
+    if (variable == nullptr) {
+      return false;
+    }
+  }
+  VariableMaskKernelFn var_src_over_mask =
+      HWY_DYNAMIC_DISPATCH(VariableRunSrcOverMaskKernel);
+  ApplyMaskFn apply_mask = HWY_DYNAMIC_DISPATCH(ApplyMaskRunKernel);
+
+  const MaskRectClip c = ClipMaskRect(x, y, mask, mask_stride, width, height,
+                                      dst_width, dst_height);
+  if (c.empty()) {
+    return true;
+  }
+  const int32_t count = c.x1 - c.x0;
+  alignas(64) uint32_t staged[kStagedChunk];
+  const uint8_t* mask_row = c.mask;
+  for (int32_t row = c.y0; row < c.y1; row++) {
+    uint8_t* dst_row = dst_base + static_cast<size_t>(row) * row_bytes +
+                       static_cast<size_t>(c.x0) * 4;
+    for (int32_t off = 0; off < count; off += kStagedChunk) {
+      const size_t n = std::min<size_t>(kStagedChunk, count - off);
+      if (mode != BlendMode::kClear) {
+        fetch_kernel(reinterpret_cast<uint8_t*>(staged), &params, c.x0 + off,
+                     row, n, 255);
+      }
+      BlendStagedMaskChunk(mode, dst_row + static_cast<size_t>(off) * 4,
+                           reinterpret_cast<const uint8_t*>(staged),
+                           mask_row + off, n, variable, var_src_over_mask,
+                           apply_mask, dst_bgra);
+    }
+    mask_row += mask_stride;
+  }
+  return true;
+}
+
+bool RunImageMaskRows(const ImageParams& params, BlendMode mode,
+                      uint8_t* dst_base, size_t row_bytes, int32_t dst_width,
+                      int32_t dst_height, int32_t x, int32_t y,
+                      const uint8_t* mask, size_t mask_stride, int32_t width,
+                      int32_t height) {
+  ImageKernelFn fetch_kernel = SelectImageKernel(params, BlendMode::kSrc);
+  VariableKernelFn variable = nullptr;
+  const bool hsl = mode >= BlendMode::kHue;
+  if (mode != BlendMode::kClear && mode != BlendMode::kSrc &&
+      mode != BlendMode::kSrcOver && !hsl) {
+    variable = SelectVariableKernel(mode);
+    if (variable == nullptr) {
+      return false;
+    }
+  }
+  VariableMaskKernelFn var_src_over_mask =
+      HWY_DYNAMIC_DISPATCH(VariableRunSrcOverMaskKernel);
+  ApplyMaskFn apply_mask = HWY_DYNAMIC_DISPATCH(ApplyMaskRunKernel);
+
+  const MaskRectClip c = ClipMaskRect(x, y, mask, mask_stride, width, height,
+                                      dst_width, dst_height);
+  if (c.empty()) {
+    return true;
+  }
+  const bool has_filter = params.color_filter.kind != ColorFilterKind::kNone;
+  const bool dst_bgra = params.dst_bgra != 0;
+  const int32_t count = c.x1 - c.x0;
+  alignas(64) uint32_t staged[kStagedChunk];
+  const uint8_t* mask_row = c.mask;
+  for (int32_t row = c.y0; row < c.y1; row++) {
+    uint8_t* dst_row = dst_base + static_cast<size_t>(row) * row_bytes +
+                       static_cast<size_t>(c.x0) * 4;
+    for (int32_t off = 0; off < count; off += kStagedChunk) {
+      const size_t n = std::min<size_t>(kStagedChunk, count - off);
+      if (mode != BlendMode::kClear) {
+        fetch_kernel(reinterpret_cast<uint8_t*>(staged), &params, c.x0 + off,
+                     row, n, 255);
+        if (has_filter) {
+          ApplyColorFilterRow(staged, n, params.color_filter, dst_bgra);
+        }
+      }
+      BlendStagedMaskChunk(mode, dst_row + static_cast<size_t>(off) * 4,
+                           reinterpret_cast<const uint8_t*>(staged),
+                           mask_row + off, n, variable, var_src_over_mask,
+                           apply_mask, dst_bgra);
+    }
+    mask_row += mask_stride;
+  }
+  return true;
+}
+
+// One FillGradientMask / FillImageMask probe per (mode, format): dispatched
+// kernels against the scalar twins, mask rows with every coverage edge.
+bool ValidateShaderMasks() {
+  constexpr int32_t kW = 37;
+  constexpr int32_t kH = 3;
+  uint8_t mask[kW * kH];
+  for (size_t i = 0; i < sizeof(mask); i++) {
+    static const uint8_t kEdgeValues[] = {0, 1, 64, 128, 254, 255};
+    mask[i] = kEdgeValues[(i * 7) % 6];
+  }
+
+  // Gradient: linear over a wide t sweep so the LUT interpolation runs.
+  float seg_start[] = {0.f, 0.5f};
+  float seg_end[] = {0.5f, 1.f};
+  float colors[] = {0.9f, 0.1f, 0.05f, 1.f,  0.1f,  0.8f,
+                    0.9f, 1.f,  0.05f, 0.2f, 0.75f, 0.6f};
+  std::vector<uint32_t> lut(512);
+  for (int fmt = 0; fmt < 2; fmt++) {
+    const bool bgra = fmt == 1;
+    for (BlendMode mode :
+         {BlendMode::kSrc, BlendMode::kSrcOver, BlendMode::kSrcATop,
+          BlendMode::kMultiply, BlendMode::kLuminosity}) {
+      GradientParams p{};
+      p.type = 0;
+      // Steep diagonal t sweep across the row, biased past both ends for the
+      // clamp tile path.
+      p.m00 = 0.06f;
+      p.m01 = 0.013f;
+      p.m02 = -0.3f;
+      p.m10 = 0.2f;
+      p.m11 = 0.07f;
+      p.m12 = 0.1f;
+      p.tile_mode = static_cast<int32_t>(TileMode::kClamp);
+      p.lut_bgra = fmt;
+      p.global_alpha = 200;
+      p.use_offsets = true;
+      p.first_offset = 0.f;
+      p.premul_stops = false;
+      p.color_count = 3;
+      p.seg_start = seg_start;
+      p.seg_end = seg_end;
+      p.colors = colors;
+      p.lut_entries = 512;
+      if (!BuildGradientLUT(p, lut.data())) {
+        return false;
+      }
+      p.lut = lut.data();
+      uint32_t dst[kW * kH];
+      uint32_t expect[kW * kH];
+      for (size_t i = 0; i < kW * kH; i++) {
+        dst[i] = ColorToPMColor(static_cast<uint32_t>(i * 2654435761u));
+      }
+      memcpy(expect, dst, sizeof(dst));
+      if (!RunGradientMaskRows(p, mode, reinterpret_cast<uint8_t*>(dst), kW * 4,
+                               kW, kH, 1, 0, mask, kW, kW - 2, kH, bgra)) {
+        return false;
+      }
+      BlendGradientMaskReference(p, mode, reinterpret_cast<uint8_t*>(expect),
+                                 kW * 4, kW, kH, 1, 0, mask, kW, kW - 2, kH,
+                                 bgra);
+      for (size_t i = 0; i < kW * kH; i++) {
+        if (dst[i] != expect[i]) {
+          return false;
+        }
+      }
+    }
+  }
+
+  // Image: the ValidateImages texture shape, one mixed-order draw.
+  constexpr int32_t kTexW = 7;
+  constexpr int32_t kTexH = 5;
+  uint8_t texels[kTexH * kTexW * 4];
+  for (int32_t y = 0; y < kTexH; y++) {
+    for (int32_t x = 0; x < kTexW; x++) {
+      const uint32_t hash = static_cast<uint32_t>(y * kTexW + x) * 2654435761u;
+      const uint32_t alpha = 128 + (hash >> 24) % 128;
+      const uint32_t r = (hash >> 8) % (alpha + 1);
+      const uint32_t g = (hash >> 16) % (alpha + 1);
+      const uint32_t b = (hash >> 4) % 200;
+      *reinterpret_cast<uint32_t*>(texels +
+                                   (static_cast<size_t>(y) * kTexW + x) * 4) =
+          r | (g << 8) | (b << 16) | (alpha << 24);
+    }
+  }
+  for (int fmt = 0; fmt < 2; fmt++) {
+    for (BlendMode mode : {BlendMode::kSrc, BlendMode::kSrcOver,
+                           BlendMode::kDstOut, BlendMode::kHue}) {
+      ImageParams p{};
+      p.tex_bgra = fmt;
+      p.dst_bgra = 1 - fmt;  // mixed orders exercise the fetch swap
+      p.texels = texels;
+      p.tex_row_bytes = static_cast<uint32_t>(kTexW) * 4;
+      p.tex_width = kTexW;
+      p.tex_height = kTexH;
+      p.m00 = 0.13f;
+      p.m01 = 0.007f;
+      p.m02 = -0.2f;
+      p.m10 = 0.21f;
+      p.m11 = 0.011f;
+      p.m12 = -0.35f;
+      p.x_tile_mode = static_cast<int32_t>(TileMode::kClamp);
+      p.y_tile_mode = static_cast<int32_t>(TileMode::kRepeat);
+      p.bilinear = true;
+      p.src_premul = true;
+      p.global_alpha = 200;
+      uint32_t dst[kW * kH];
+      uint32_t expect[kW * kH];
+      for (size_t i = 0; i < kW * kH; i++) {
+        dst[i] = ColorToPMColor(static_cast<uint32_t>(i * 2654435761u));
+      }
+      memcpy(expect, dst, sizeof(dst));
+      if (!RunImageMaskRows(p, mode, reinterpret_cast<uint8_t*>(dst), kW * 4,
+                            kW, kH, 1, 0, mask, kW, kW - 2, kH)) {
+        return false;
+      }
+      BlendImageMaskReference(p, mode, reinterpret_cast<uint8_t*>(expect),
+                              kW * 4, kW, kH, 1, 0, mask, kW, kW - 2, kH,
+                              p.dst_bgra != 0);
+      for (size_t i = 0; i < kW * kH; i++) {
+        if (dst[i] != expect[i]) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
+// Glyph-mask blend whose source colors come from a gradient: each row is
+// fetched at full coverage through the gradient kSrc kernels (paint alpha and
+// the folded color filter already live in the LUT chain, exactly like
+// FillGradientSpans) and then meets the mask bytes as write-side coverage.
+// Rect / mask / destination contract identical to BlendMaskRect.
+//
+// Unlike FillGradientSpans this does not fall back to the caller when the
+// accelerator is unavailable: a deferred glyph task cannot re-render through
+// the legacy brush, so the scalar reference twin runs instead (bit-exact
+// with the kernels). Returns false only on invalid input or an unsupported
+// mode.
+bool FillGradientMask(const GradientParams& params, BlendMode mode,
+                      uint8_t* dst_base, size_t row_bytes, int32_t dst_width,
+                      int32_t dst_height, int32_t x, int32_t y,
+                      const uint8_t* mask, size_t mask_stride, int32_t width,
+                      int32_t height, bool dst_bgra) {
+  if (mask == nullptr || width < 0 || height < 0 ||
+      mode > BlendMode::kLastMode || params.lut == nullptr ||
+      params.lut_entries < 2 || params.lut_bgra != (dst_bgra ? 1 : 0)) {
+    return false;
+  }
+  if (mode == BlendMode::kDst) {
+    return true;
+  }
+  if (!Available()) {
+    BlendGradientMaskReference(params, mode, dst_base, row_bytes, dst_width,
+                               dst_height, x, y, mask, mask_stride, width,
+                               height, dst_bgra);
+    return true;
+  }
+  return RunGradientMaskRows(params, mode, dst_base, row_bytes, dst_width,
+                             dst_height, x, y, mask, mask_stride, width, height,
+                             dst_bgra);
+}
+
+// Glyph-mask blend whose source colors come from an image shader: per-row
+// fetch through the image kSrc kernels (paint alpha folded, optional color
+// filter applied on the staged row - the PixmapBrush chain) with the mask as
+// write-side coverage. Contract and fallback semantics as FillGradientMask.
+bool FillImageMask(const ImageParams& params, BlendMode mode, uint8_t* dst_base,
+                   size_t row_bytes, int32_t dst_width, int32_t dst_height,
+                   int32_t x, int32_t y, const uint8_t* mask,
+                   size_t mask_stride, int32_t width, int32_t height) {
+  if (mask == nullptr || width < 0 || height < 0 ||
+      mode > BlendMode::kLastMode) {
+    return false;
+  }
+  if (mode == BlendMode::kDst) {
+    return true;
+  }
+  if (params.texels == nullptr || params.tex_width < 1 ||
+      params.tex_height < 1 ||
+      params.tex_row_bytes < static_cast<size_t>(params.tex_width) * 4 ||
+      params.tex_row_bytes * static_cast<size_t>(params.tex_height) >
+          0xffffffffull ||
+      (params.tex_bgra != 0 && params.tex_bgra != 1) ||
+      (params.dst_bgra != 0 && params.dst_bgra != 1) ||
+      !ValidateColorFilterParams(params.color_filter)) {
+    return false;
+  }
+  const float matrix[6] = {params.m00, params.m01, params.m02,
+                           params.m10, params.m11, params.m12};
+  for (float entry : matrix) {
+    if (!std::isfinite(entry)) {
+      return false;
+    }
+  }
+  if (!Available()) {
+    BlendImageMaskReference(params, mode, dst_base, row_bytes, dst_width,
+                            dst_height, x, y, mask, mask_stride, width, height,
+                            params.dst_bgra != 0);
+    return true;
+  }
+  return RunImageMaskRows(params, mode, dst_base, row_bytes, dst_width,
+                          dst_height, x, y, mask, mask_stride, width, height);
 }
 
 bool StackBlurHorizontal(const uint8_t* src, size_t src_row_bytes, uint8_t* dst,

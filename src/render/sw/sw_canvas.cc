@@ -38,6 +38,29 @@
 #include "src/tracing.hpp"
 
 namespace skity {
+
+#ifdef SKITY_SW_ACCEL
+// Definition of the opaque glyph shader plan declared in sw_canvas.hpp: the
+// frozen gradient / image accelerator params for one glyph-mask run plus
+// every object their raw pointers reach. All storage is plan-owned - the
+// segment tables and the 512-entry LUT are copies (never the per-thread
+// gradient cache), the stop table moves in from the build-time descriptor,
+// and the pixmap / color filter shared_ptrs keep the texture bytes and the
+// callback context alive - so deferred band-parallel tasks can blend long
+// after the drawing thread moved on.
+struct GlyphShaderPlan {
+  bool is_gradient = false;
+  sw_accel::GradientParams grad{};
+  sw_accel::ImageParams img{};
+  Shader::GradientInfo info{};
+  std::vector<float> seg_start;
+  std::vector<float> seg_end;
+  std::vector<uint32_t> lut;
+  std::shared_ptr<Pixmap> pixmap;
+  std::shared_ptr<ColorFilter> color_filter;
+};
+#endif
+
 namespace {
 // Deferred-blend batch watermark: a capture beyond this flushes early so a
 // long replay cannot pile up unbounded span memory between flush points.
@@ -778,10 +801,10 @@ void SWCanvas::CaptureShapeBlend(std::vector<Span> spans, ShapeBlendTask shape,
   RegisterPendingTask();
 }
 
-void SWCanvas::CaptureGlyphMask(const uint8_t* mask, size_t stride, int32_t x,
-                                int32_t y, int32_t width, int32_t height,
-                                PMColor color_pm, uint8_t global_alpha,
-                                BlendMode blend) {
+void SWCanvas::CaptureGlyphMask(
+    const uint8_t* mask, size_t stride, int32_t x, int32_t y, int32_t width,
+    int32_t height, PMColor color_pm, uint8_t global_alpha, BlendMode blend,
+    std::shared_ptr<const GlyphShaderPlan> shader_plan) {
   pending_task_bytes_ += sizeof(PendingTask);
   PendingTask task;
   task.kind = PendingTask::Kind::kGlyphMask;
@@ -798,6 +821,7 @@ void SWCanvas::CaptureGlyphMask(const uint8_t* mask, size_t stride, int32_t x,
   task.glyph_mask.global_alpha = global_alpha;
   task.glyph_mask.blend = blend;
   task.glyph_mask.clip = CurrentState()->clip;
+  task.glyph_mask.shader_plan = std::move(shader_plan);
   pending_tasks_.push_back(std::move(task));
   RegisterPendingTask();
 }
@@ -805,11 +829,47 @@ void SWCanvas::CaptureGlyphMask(const uint8_t* mask, size_t stride, int32_t x,
 void SWCanvas::BlendGlyphMaskWindow(
     const uint8_t* mask, size_t stride, int32_t x, int32_t y, int32_t width,
     int32_t height, PMColor color_pm, uint8_t global_alpha, BlendMode blend,
-    std::shared_ptr<const RasterClip> const& clip) {
+    std::shared_ptr<const RasterClip> const& clip,
+    std::shared_ptr<const GlyphShaderPlan> const& shader_plan) {
   auto* bitmap_addr = bitmap_->GetPixelAddr();
   auto row_bytes = bitmap_->RowBytes();
   auto surface_w = static_cast<int32_t>(bitmap_->Width());
   auto surface_h = static_cast<int32_t>(bitmap_->Height());
+  const bool dst_bgra = bitmap_->GetColorType() == ColorType::kBGRA;
+  // One dispatch point for every arm below: solid draws prefer the SIMD
+  // BlendMaskRect with the scalar BlendGlyphMaskRect behind it; shader plans
+  // always run through FillGradientMask / FillImageMask (which carry their
+  // own bit-exact scalar twin for the unavailable-accel case - a deferred
+  // glyph task has no legacy re-render to fall back into).
+  const auto blend_window = [&](const uint8_t* m, size_t m_stride, int32_t mx,
+                                int32_t my, int32_t mw, int32_t mh) {
+#ifdef SKITY_SW_ACCEL
+    if (shader_plan) {
+      if (shader_plan->is_gradient) {
+        sw_accel::FillGradientMask(shader_plan->grad, blend, bitmap_addr,
+                                   row_bytes, surface_w, surface_h, mx, my, m,
+                                   m_stride, mw, mh, dst_bgra);
+      } else {
+        sw_accel::FillImageMask(shader_plan->img, blend, bitmap_addr, row_bytes,
+                                surface_w, surface_h, mx, my, m, m_stride, mw,
+                                mh);
+      }
+      return;
+    }
+    bool blended = false;
+    if (context_->AccelEnabled()) {
+      blended = sw_accel::BlendMaskRect(
+          blend, color_pm, global_alpha, bitmap_addr, row_bytes, surface_w,
+          surface_h, mx, my, m, m_stride, mw, mh, dst_bgra);
+    }
+    if (!blended)
+#endif
+    {
+      BlendGlyphMaskRect(m, m_stride, mx, my, mw, mh, bitmap_addr, row_bytes,
+                         surface_w, surface_h, color_pm, global_alpha, blend,
+                         dst_bgra);
+    }
+  };
   if (clip && clip->HasRuns()) {
     // The clip coverage varies per pixel: compose it into the glyph mask
     // using a monotonic clip cursor and Highway SIMD MulAlphaRow. Typical
@@ -840,22 +900,7 @@ void SWCanvas::BlendGlyphMaskWindow(
           }
         }
       }
-#ifdef SKITY_SW_ACCEL
-      bool blended = false;
-      if (use_accel) {
-        blended = sw_accel::BlendMaskRect(
-            blend, color_pm, global_alpha, bitmap_addr, row_bytes, surface_w,
-            surface_h, x, y, combined, static_cast<size_t>(width), width,
-            height, bitmap_->GetColorType() == ColorType::kBGRA);
-      }
-      if (!blended)
-#endif
-      {
-        BlendGlyphMaskRect(combined, static_cast<size_t>(width), x, y, width,
-                           height, bitmap_addr, row_bytes, surface_w, surface_h,
-                           color_pm, global_alpha, blend,
-                           bitmap_->GetColorType() == ColorType::kBGRA);
-      }
+      blend_window(combined, static_cast<size_t>(width), x, y, width, height);
     } else {
       std::vector<uint8_t> combined(static_cast<size_t>(width));
       for (int32_t row = y; row < y + height; row++) {
@@ -875,41 +920,11 @@ void SWCanvas::BlendGlyphMaskWindow(
                 static_cast<uint8_t>(MulDiv255Round(glyph_row[i], combined[i]));
           }
         }
-#ifdef SKITY_SW_ACCEL
-        bool blended = false;
-        if (use_accel) {
-          blended = sw_accel::BlendMaskRect(
-              blend, color_pm, global_alpha, bitmap_addr, row_bytes, surface_w,
-              surface_h, x, row, combined.data(), width, width, 1,
-              bitmap_->GetColorType() == ColorType::kBGRA);
-        }
-        if (!blended)
-#endif
-        {
-          BlendGlyphMaskRect(combined.data(), width, x, row, width, 1,
-                             bitmap_addr, row_bytes, surface_w, surface_h,
-                             color_pm, global_alpha, blend,
-                             bitmap_->GetColorType() == ColorType::kBGRA);
-        }
+        blend_window(combined.data(), width, x, row, width, 1);
       }
     }
   } else {
-#ifdef SKITY_SW_ACCEL
-    bool blended = false;
-    if (context_->AccelEnabled()) {
-      blended = sw_accel::BlendMaskRect(
-          blend, color_pm, global_alpha, bitmap_addr, row_bytes, surface_w,
-          surface_h, x, y, mask, stride, width, height,
-          bitmap_->GetColorType() == ColorType::kBGRA);
-    }
-    if (!blended)
-#endif
-    {
-      BlendGlyphMaskRect(mask, stride, x, y, width, height, bitmap_addr,
-                         row_bytes, surface_w, surface_h, color_pm,
-                         global_alpha, blend,
-                         bitmap_->GetColorType() == ColorType::kBGRA);
-    }
+    blend_window(mask, stride, x, y, width, height);
   }
 }
 
@@ -987,7 +1002,47 @@ void SWCanvas::BlendGlyphTaskSlice(PendingTask const& task, int32_t band_y0,
   BlendGlyphMaskWindow(
       glyph.mask + static_cast<size_t>(y0 - glyph.y) * glyph.stride,
       glyph.stride, glyph.x, y0, glyph.width, y1 - y0, glyph.color_pm,
-      glyph.global_alpha, glyph.blend, glyph.clip);
+      glyph.global_alpha, glyph.blend, glyph.clip, glyph.shader_plan);
+}
+
+std::shared_ptr<const GlyphShaderPlan> SWCanvas::MakeGlyphShaderPlan(
+    BrushDescriptor const& descriptor) {
+#ifdef SKITY_SW_ACCEL
+  if (!context_->AccelEnabled() || !sw_accel::Available()) {
+    return nullptr;
+  }
+  auto plan = std::make_shared<GlyphShaderPlan>();
+  const bool bgra = bitmap_->GetColorType() == ColorType::kBGRA;
+  if (descriptor.is_gradient) {
+    Shader::GradientInfo info = descriptor.gradient_info;
+    if (!BuildGradientDrawParams(
+            info, descriptor.gradient_type, descriptor.device_to_local,
+            descriptor.alpha_f, descriptor.color_filter.get(), bgra,
+            /*own_lut=*/true, &plan->grad, &plan->seg_start, &plan->seg_end,
+            &plan->lut)) {
+      return nullptr;
+    }
+    // grad.colors points into info.colors' buffer; the move hands that exact
+    // buffer to the plan (vector moves steal the storage).
+    plan->info = std::move(info);
+    plan->is_gradient = true;
+    return plan;
+  }
+  if (descriptor.is_image) {
+    Bitmap texture(descriptor.pixmap);
+    if (!BuildImageDrawParams(
+            &texture, descriptor.points_to_unit, descriptor.sampling,
+            descriptor.x_tile, descriptor.y_tile, descriptor.alpha_f,
+            descriptor.color_filter.get(), bitmap_,
+            bitmap_->GetPixmap()->GetColorSpace(), &plan->img)) {
+      return nullptr;
+    }
+    plan->pixmap = descriptor.pixmap;
+    plan->color_filter = descriptor.color_filter;
+    return plan;
+  }
+#endif
+  return nullptr;
 }
 
 // Blends every slice of one task that falls inside the band rows, in the
@@ -1557,18 +1612,69 @@ void SWCanvas::FillGlyphs(uint32_t count, const GlyphID* glyphs,
     return;
   }
 
-  // Run-level eligibility for the A8 glyph mask path: solid-color fills of
-  // outline fonts on premul RGBA targets. Shader, color filter and stroke
-  // text keep the path pipeline. Clips of every tier are supported: bounds
+  // Run-level eligibility for the A8 glyph mask path: fills of outline fonts
+  // on premul RGBA/BGRA targets with a solid color, a solid color + color
+  // filter (folded into one constant, exactly the scalar BrushH chain) or a
+  // gradient / image shader (per-pixel colors through the mask, via
+  // GlyphShaderPlan). Stroke text and unsupported shader configurations
+  // keep the path pipeline. Clips of every tier are supported: bounds
   // through the blit window, run-encoded clips through per-row staging.
-  const bool mask_eligible =
-      paint.GetShader() == nullptr && paint.GetColorFilter() == nullptr &&
+  const bool surface_eligible =
       SWRenderTarget::IsWritable(bitmap_) &&
       bitmap_->GetAlphaType() == AlphaType::kPremul_AlphaType &&
       (bitmap_->GetColorType() == ColorType::kRGBA ||
        bitmap_->GetColorType() == ColorType::kBGRA);
+  bool mask_eligible = surface_eligible;
 
   const Matrix ctm = CurrentTransform();
+  const auto& bitmap_space = bitmap_->GetPixmap()->GetColorSpace();
+  PMColor color_pm =
+      ColorToPMColor(Color4fToColor(paint.GetFillColor(bitmap_space)));
+  uint8_t global_alpha = static_cast<uint8_t>(255 * paint.GetAlphaF());
+  std::shared_ptr<const GlyphShaderPlan> shader_plan;
+  if (paint.GetShader() != nullptr || paint.GetColorFilter() != nullptr) {
+    // Shader / color-filter runs only ride the mask path through the
+    // resolved plan (or the folded constant) below - otherwise the path
+    // pipeline keeps them (that includes the accel-off arm, which must
+    // render through the legacy brushes).
+    mask_eligible = false;
+#ifdef SKITY_SW_ACCEL
+    if (surface_eligible && context_->AccelEnabled()) {
+      // Resolve the color filter / shader once for the whole run; the bounds
+      // stay empty because only the layer branches of MakeBrushDescriptor
+      // would read them, and shader glyph masks stay on the path pipeline
+      // while drawing into a layer (the layer-local gradient / image matrices
+      // fold per-glyph ink bounds there, which a shared run plan cannot
+      // reproduce).
+      const BrushDescriptor descriptor =
+          MakeBrushDescriptor(paint, false, Rect{});
+      const bool solid_fill =
+          paint.GetShader() == nullptr || descriptor.gradient_fallback;
+      if (!solid_fill && !IsDrawingLayer()) {
+        shader_plan = MakeGlyphShaderPlan(descriptor);
+        mask_eligible = shader_plan != nullptr;
+      } else if (solid_fill) {
+        // Solid + color filter: fold opacity then the filter into one
+        // constant (BrushH's exact order); the mask stays the write-side
+        // coverage. Degenerate gradients arrive with the opacity already
+        // folded into descriptor.color (MakeBrushDescriptor's fallback arm).
+        const float alpha_f =
+            descriptor.gradient_fallback ? 1.f : descriptor.alpha_f;
+        PMColor pm = ColorToPMColor(Color4fToColor(descriptor.color));
+        if (alpha_f < 1.f) {
+          const uint8_t ga = static_cast<uint8_t>(255 * alpha_f);
+          pm = PMColorMul(pm, ColorSetARGB(ga, ga, ga, ga));
+        }
+        if (descriptor.color_filter) {
+          pm = descriptor.color_filter->FilterColor(pm);
+        }
+        color_pm = pm;
+        global_alpha = 255;
+        mask_eligible = true;
+      }
+    }
+#endif
+  }
   const Matrix22 transform22{ctm.GetScaleX(), ctm.GetSkewX(), ctm.GetSkewY(),
                              ctm.GetScaleY()};
   GlyphPositionRoundingSpec rounding_spec;
@@ -1579,10 +1685,6 @@ void SWCanvas::FillGlyphs(uint32_t count, const GlyphID* glyphs,
       mask_eligible
           ? ScalerContextDesc::MakeTransformed(font, paint, 1.f, transform22)
           : ScalerContextDesc{};
-  const auto& bitmap_space = bitmap_->GetPixmap()->GetColorSpace();
-  const PMColor color_pm =
-      ColorToPMColor(Color4fToColor(paint.GetFillColor(bitmap_space)));
-  const uint8_t global_alpha = static_cast<uint8_t>(255 * paint.GetAlphaF());
   const Rect clip = GetScanClipBounds();
   // The rasterizer's clip window: floor on the left/top, ceil on the
   // right/bottom (SWRaster::RastePath floors and ceils the intersected
@@ -1638,12 +1740,13 @@ void SWCanvas::FillGlyphs(uint32_t count, const GlyphID* glyphs,
               FlushPendingTasks();
             }
             CaptureGlyphMask(mask_ptr, mask.stride, x0, y0, x1 - x0, y1 - y0,
-                             color_pm, global_alpha, paint.GetBlendMode());
+                             color_pm, global_alpha, paint.GetBlendMode(),
+                             shader_plan);
             continue;
           }
           BlendGlyphMaskWindow(mask_ptr, mask.stride, x0, y0, x1 - x0, y1 - y0,
                                color_pm, global_alpha, paint.GetBlendMode(),
-                               CurrentState()->clip);
+                               CurrentState()->clip, shader_plan);
         }
         continue;
       }

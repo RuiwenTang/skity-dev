@@ -599,180 +599,10 @@ class AcceleratedGradientColorBrush : public GradientColorBrush {
 
  private:
   bool BuildParams() {
-    if (!sw_accel::Available()) {
-      return false;
-    }
-    params_.lut_bgra =
-        CurrentBitmap()->GetColorType() == ColorType::kBGRA ? 1 : 0;
-    const auto& offsets = info_.color_offsets;
-    const int32_t count = static_cast<int32_t>(info_.colors.size());
-    // A short offsets table would read out of bounds below (the legacy scan
-    // has the same assumption); keep such gradients on the scalar path.
-    if (count < 2 ||
-        (!offsets.empty() && offsets.size() < info_.colors.size())) {
-      return false;
-    }
-    const Matrix m = PointsToUnit(info_, type_) * device_to_local_;
-    // Sweep bias/scale ride GradientInfo::radius (MakeSweepFull: bias = -t0,
-    // scale = 1/(t1 - t0)).
-    params_.type = type_ == Shader::GradientType::kSweep    ? 2
-                   : type_ == Shader::GradientType::kRadial ? 1
-                                                            : 0;
-    params_.sweep_bias = info_.radius[0];
-    params_.sweep_scale = info_.radius[1];
-    params_.m00 = m.GetScaleX();
-    params_.m01 = m.GetSkewX();
-    params_.m02 = m.GetTranslateX();
-    params_.m10 = m.GetSkewY();
-    params_.m11 = m.GetScaleY();
-    params_.m12 = m.GetTranslateY();
-    const float values[6] = {params_.m00, params_.m01, params_.m02,
-                             params_.m10, params_.m11, params_.m12};
-    for (float v : values) {
-      // Degenerate transforms make t non-finite.
-      if (!std::isfinite(v)) {
-        return false;
-      }
-    }
-    if (type_ == Shader::GradientType::kConical) {
-      // Classify exactly like ConicalGradientColorBrush::OnPreBrush (same
-      // float expression order - the kernel mirrors these scalars).
-      Point c0 = info_.point[0];
-      Point c1 = info_.point[1];
-      float r0 = info_.radius[0];
-      float r1 = info_.radius[1];
-      if (r0 < 0 || r1 < 0) {
-        // The scalar brush paints these fully transparent; keep it there.
-        return false;
-      }
-      const float delta_center = (c1 - c0).Length();
-      const float delta_radius = std::abs(r1 - r0);
-      constexpr float kNearlyZero = 1.0f / (1 << 12);
-      auto fill_case_matrix = [&](const Point& a, const Point& b) {
-        const Matrix case_m = PointsToUnit(a, b);
-        params_.n00 = case_m.GetScaleX();
-        params_.n01 = case_m.GetSkewX();
-        params_.n02 = case_m.GetTranslateX();
-        params_.n10 = case_m.GetSkewY();
-        params_.n11 = case_m.GetScaleY();
-        params_.n12 = case_m.GetTranslateY();
-      };
-      if (delta_center < kNearlyZero) {
-        if (delta_radius < kNearlyZero) {
-          // Concentric equal radii: the scalar paints transparent; keep it.
-          return false;
-        }
-        params_.type = 4;
-        params_.conical_scale = 1.0 / delta_radius;
-        params_.conical_sign = delta_radius < 0 ? -1.f : 1.f;
-        params_.conical_bias = r0 / delta_radius;
-        params_.conical_c0x = c0.x;
-        params_.conical_c0y = c0.y;
-      } else if (delta_radius < kNearlyZero) {
-        params_.type = 5;
-        fill_case_matrix(c0, c1);
-        const float r = r0 / delta_center;
-        params_.conical_r2 = r * r;
-      } else {
-        params_.type = 3;
-        const bool swap01 = r1 < kNearlyZero;
-        if (swap01) {
-          std::swap(c0, c1);
-          std::swap(r0, r1);
-        }
-        const float f = r0 / (r0 - r1);
-        const Point cf = c0 * (1.f - f) + c1 * f;
-        const float r1n = r1 / (c1 - cf).Length();
-        params_.conical_f = f;
-        params_.conical_r1sq = r1n * r1n;
-        params_.conical_r1_kind =
-            std::abs(r1n - 1.f) < kNearlyZero ? 0 : (r1n > 1.f ? 1 : 2);
-        params_.conical_swap01 = swap01 ? 1 : 0;
-        fill_case_matrix(cf, c1);
-      }
-      const float case_values[6] = {params_.n00, params_.n01, params_.n02,
-                                    params_.n10, params_.n11, params_.n12};
-      const float scalar_values[5] = {params_.conical_f, params_.conical_r1sq,
-                                      params_.conical_scale,
-                                      params_.conical_bias, params_.conical_r2};
-      for (float v : case_values) {
-        if (!std::isfinite(v)) {
-          return false;
-        }
-      }
-      for (float v : scalar_values) {
-        if (!std::isfinite(v)) {
-          return false;
-        }
-      }
-    }
-    params_.tile_mode = static_cast<int32_t>(info_.tile_mode);
-    // Paint alpha (the GPU's gradient_info.global_alpha uniform): folded
-    // color-level by the kernels, never baked into the LUT (the cache is
-    // keyed on the stop table only).
-    params_.global_alpha = static_cast<uint8_t>(255 * global_alpha);
-    params_.use_offsets = !offsets.empty();
-    params_.premul_stops = info_.gradientFlags != 0;
-    if (params_.use_offsets) {
-      params_.first_offset = offsets.front();
-    }
-    params_.color_count = count;
-    // Segment table with the legacy values: declared offsets, or the uniform
-    // step grid (LerpColor computes step * i with the same float ops).
-    const float step = 1.f / (count - 1);
-    seg_start_.resize(static_cast<size_t>(count) - 1);
-    seg_end_.resize(static_cast<size_t>(count) - 1);
-    for (int32_t i = 0; i < count - 1; i++) {
-      if (params_.use_offsets) {
-        seg_start_[i] = offsets[i];
-        seg_end_[i] = offsets[i + 1];
-      } else {
-        seg_start_[i] = step * i;
-        seg_end_[i] = step * (i + 1);
-      }
-    }
-    params_.seg_start = seg_start_.data();
-    params_.seg_end = seg_end_.data();
-    params_.colors = &info_.colors.front().e[0];
-    // Fetch the baked stop chain from the per-thread LUT cache (keyed on
-    // the stop table only - animated transforms reuse one entry). When a
-    // ColorFilter is attached, fold global_alpha and the filter into a
-    // draw-local 512-entry LUT (preserving BrushH's opacity -> filter order
-    // without polluting the shared cache). Out-of-domain pixels (kDecal /
-    // conical invalid) bypass the LUT and emit transparent 0, so a filter that
-    // maps 0 to a non-zero color stays on the scalar fallback there.
-    ColorFilter* cf = GetColorFilter();
-    if (cf != nullptr && (info_.tile_mode == TileMode::kDecal ||
-                          type_ == Shader::GradientType::kConical)) {
-      if (cf->FilterColor(0) != 0) {
-        return false;
-      }
-    }
-    const uint32_t* base_lut = sw_accel::AcquireGradientLUT(params_);
-    if (base_lut == nullptr) {
-      return false;
-    }
-    if (cf != nullptr) {
-      // FilterColor works in the PMColor convention; the draw-local LUT
-      // lands back in the destination's word order.
-      const bool bgra = params_.lut_bgra != 0;
-      const uint8_t ga = params_.global_alpha;
-      const PMColor opacity = ColorSetARGB(ga, ga, ga, ga);
-      for (int32_t i = 0; i < 512; i++) {
-        PMColor c = bgra ? base_lut[i] : PMColorSwapRB(base_lut[i]);
-        if (ga != 255) {
-          c = PMColorMul(c, opacity);
-        }
-        c = cf->FilterColor(c);
-        filtered_lut_[i] = bgra ? c : PMColorSwapRB(c);
-      }
-      params_.lut = filtered_lut_.data();
-      params_.global_alpha = 255;
-    } else {
-      params_.lut = base_lut;
-    }
-    params_.lut_entries = 512;
-    return true;
+    return BuildGradientDrawParams(
+        info_, type_, device_to_local_, global_alpha, GetColorFilter(),
+        CurrentBitmap()->GetColorType() == ColorType::kBGRA,
+        /*own_lut=*/false, &params_, &seg_start_, &seg_end_, &filtered_lut_);
   }
 
   Matrix device_to_local_ = {};
@@ -780,11 +610,200 @@ class AcceleratedGradientColorBrush : public GradientColorBrush {
   sw_accel::GradientParams params_ = {};
   std::vector<float> seg_start_;
   std::vector<float> seg_end_;
-  std::array<uint32_t, 512> filtered_lut_{};
+  std::vector<uint32_t> filtered_lut_;
   std::unique_ptr<SWSpanBrush> fallback_;
   bool params_built_ = false;
   bool use_accel_ = false;
 };
+#endif
+
+#ifdef SKITY_SW_ACCEL
+bool BuildGradientDrawParams(Shader::GradientInfo const& info,
+                             Shader::GradientType type,
+                             Matrix const& device_to_local, float global_alpha,
+                             ColorFilter* color_filter, bool dst_bgra,
+                             bool own_lut, sw_accel::GradientParams* params,
+                             std::vector<float>* seg_start,
+                             std::vector<float>* seg_end,
+                             std::vector<uint32_t>* lut_store) {
+  sw_accel::GradientParams& p = *params;
+  p = {};
+  p.lut_bgra = dst_bgra ? 1 : 0;
+  const auto& offsets = info.color_offsets;
+  const int32_t count = static_cast<int32_t>(info.colors.size());
+  // A short offsets table would read out of bounds below (the legacy scan
+  // has the same assumption); keep such gradients on the scalar path.
+  if (count < 2 || (!offsets.empty() && offsets.size() < info.colors.size())) {
+    return false;
+  }
+  const Matrix m = PointsToUnit(info, type) * device_to_local;
+  // Sweep bias/scale ride GradientInfo::radius (MakeSweepFull: bias = -t0,
+  // scale = 1/(t1 - t0)).
+  p.type = type == Shader::GradientType::kSweep    ? 2
+           : type == Shader::GradientType::kRadial ? 1
+                                                   : 0;
+  p.sweep_bias = info.radius[0];
+  p.sweep_scale = info.radius[1];
+  p.m00 = m.GetScaleX();
+  p.m01 = m.GetSkewX();
+  p.m02 = m.GetTranslateX();
+  p.m10 = m.GetSkewY();
+  p.m11 = m.GetScaleY();
+  p.m12 = m.GetTranslateY();
+  const float values[6] = {p.m00, p.m01, p.m02, p.m10, p.m11, p.m12};
+  for (float v : values) {
+    // Degenerate transforms make t non-finite.
+    if (!std::isfinite(v)) {
+      return false;
+    }
+  }
+  if (type == Shader::GradientType::kConical) {
+    // Classify exactly like ConicalGradientColorBrush::OnPreBrush (same
+    // float expression order - the kernel mirrors these scalars).
+    Point c0 = info.point[0];
+    Point c1 = info.point[1];
+    float r0 = info.radius[0];
+    float r1 = info.radius[1];
+    if (r0 < 0 || r1 < 0) {
+      // The scalar brush paints these fully transparent; keep it there.
+      return false;
+    }
+    const float delta_center = (c1 - c0).Length();
+    const float delta_radius = std::abs(r1 - r0);
+    constexpr float kNearlyZero = 1.0f / (1 << 12);
+    auto fill_case_matrix = [&](const Point& a, const Point& b) {
+      const Matrix case_m = PointsToUnit(a, b);
+      p.n00 = case_m.GetScaleX();
+      p.n01 = case_m.GetSkewX();
+      p.n02 = case_m.GetTranslateX();
+      p.n10 = case_m.GetSkewY();
+      p.n11 = case_m.GetScaleY();
+      p.n12 = case_m.GetTranslateY();
+    };
+    if (delta_center < kNearlyZero) {
+      if (delta_radius < kNearlyZero) {
+        // Concentric equal radii: the scalar paints transparent; keep it.
+        return false;
+      }
+      p.type = 4;
+      p.conical_scale = 1.0 / delta_radius;
+      p.conical_sign = delta_radius < 0 ? -1.f : 1.f;
+      p.conical_bias = r0 / delta_radius;
+      p.conical_c0x = c0.x;
+      p.conical_c0y = c0.y;
+    } else if (delta_radius < kNearlyZero) {
+      p.type = 5;
+      fill_case_matrix(c0, c1);
+      const float r = r0 / delta_center;
+      p.conical_r2 = r * r;
+    } else {
+      p.type = 3;
+      const bool swap01 = r1 < kNearlyZero;
+      if (swap01) {
+        std::swap(c0, c1);
+        std::swap(r0, r1);
+      }
+      const float f = r0 / (r0 - r1);
+      const Point cf = c0 * (1.f - f) + c1 * f;
+      const float r1n = r1 / (c1 - cf).Length();
+      p.conical_f = f;
+      p.conical_r1sq = r1n * r1n;
+      p.conical_r1_kind =
+          std::abs(r1n - 1.f) < kNearlyZero ? 0 : (r1n > 1.f ? 1 : 2);
+      p.conical_swap01 = swap01 ? 1 : 0;
+      fill_case_matrix(cf, c1);
+    }
+    const float case_values[6] = {p.n00, p.n01, p.n02, p.n10, p.n11, p.n12};
+    const float scalar_values[5] = {p.conical_f, p.conical_r1sq,
+                                    p.conical_scale, p.conical_bias,
+                                    p.conical_r2};
+    for (float v : case_values) {
+      if (!std::isfinite(v)) {
+        return false;
+      }
+    }
+    for (float v : scalar_values) {
+      if (!std::isfinite(v)) {
+        return false;
+      }
+    }
+  }
+  p.tile_mode = static_cast<int32_t>(info.tile_mode);
+  // Paint alpha (the GPU's gradient_info.global_alpha uniform): folded
+  // color-level by the kernels, never baked into the LUT (the cache is
+  // keyed on the stop table only).
+  p.global_alpha = static_cast<uint8_t>(255 * global_alpha);
+  p.use_offsets = !offsets.empty();
+  p.premul_stops = info.gradientFlags != 0;
+  if (p.use_offsets) {
+    p.first_offset = offsets.front();
+  }
+  p.color_count = count;
+  // Segment table with the legacy values: declared offsets, or the uniform
+  // step grid (LerpColor computes step * i with the same float ops).
+  const float step = 1.f / (count - 1);
+  seg_start->resize(static_cast<size_t>(count) - 1);
+  seg_end->resize(static_cast<size_t>(count) - 1);
+  for (int32_t i = 0; i < count - 1; i++) {
+    if (p.use_offsets) {
+      (*seg_start)[i] = offsets[i];
+      (*seg_end)[i] = offsets[i + 1];
+    } else {
+      (*seg_start)[i] = step * i;
+      (*seg_end)[i] = step * (i + 1);
+    }
+  }
+  p.seg_start = seg_start->data();
+  p.seg_end = seg_end->data();
+  p.colors = &info.colors.front().e[0];
+  // Fetch the baked stop chain from the per-thread LUT cache (keyed on
+  // the stop table only - animated transforms reuse one entry). When a
+  // ColorFilter is attached, fold global_alpha and the filter into a
+  // draw-local 512-entry LUT (preserving BrushH's opacity -> filter order
+  // without polluting the shared cache). Out-of-domain pixels (kDecal /
+  // conical invalid) bypass the LUT and emit transparent 0, so a filter that
+  // maps 0 to a non-zero color stays on the scalar fallback there.
+  ColorFilter* cf = color_filter;
+  if (cf != nullptr && (info.tile_mode == TileMode::kDecal ||
+                        type == Shader::GradientType::kConical)) {
+    if (cf->FilterColor(0) != 0) {
+      return false;
+    }
+  }
+  const uint32_t* base_lut = sw_accel::AcquireGradientLUT(p);
+  if (base_lut == nullptr) {
+    return false;
+  }
+  if (cf != nullptr) {
+    // FilterColor works in the PMColor convention; the draw-local LUT
+    // lands back in the destination's word order.
+    const bool bgra = p.lut_bgra != 0;
+    const uint8_t ga = p.global_alpha;
+    const PMColor opacity = ColorSetARGB(ga, ga, ga, ga);
+    lut_store->resize(512);
+    for (int32_t i = 0; i < 512; i++) {
+      PMColor c = bgra ? base_lut[i] : PMColorSwapRB(base_lut[i]);
+      if (ga != 255) {
+        c = PMColorMul(c, opacity);
+      }
+      c = cf->FilterColor(c);
+      (*lut_store)[i] = bgra ? c : PMColorSwapRB(c);
+    }
+    p.lut = lut_store->data();
+    p.global_alpha = 255;
+  } else if (own_lut) {
+    // Deferred glyph plans copy the cached table: the per-thread slot may be
+    // evicted before the task blends. The paint alpha keeps folding in the
+    // kernels, exactly like the span path.
+    lut_store->resize(512);
+    memcpy(lut_store->data(), base_lut, 512 * sizeof(uint32_t));
+    p.lut = lut_store->data();
+  } else {
+    p.lut = base_lut;
+  }
+  p.lut_entries = 512;
+  return true;
+}
 #endif
 
 std::unique_ptr<GradientColorBrush> GradientColorBrush::MakeGradientColorBrush(
@@ -870,14 +889,28 @@ PixmapBrush::PixmapBrush(std::vector<Span> const& spans, Bitmap* bitmap,
       bitmap_sampler_(*texture_.get(), sampling, x_tile_mode, y_tile_mode,
                       target_space) {
 #ifdef SKITY_SW_ACCEL
+  accel_ok_ = BuildImageDrawParams(
+      texture_.get(), points_to_unit, sampling, x_tile_mode, y_tile_mode,
+      global_alpha, color_filter, bitmap, target_space, &accel_params_);
+#endif
+}
+
+#ifdef SKITY_SW_ACCEL
+bool BuildImageDrawParams(Bitmap* texture, Matrix const& points_to_unit,
+                          SamplingOptions const& sampling, TileMode x_tile,
+                          TileMode y_tile, float global_alpha,
+                          ColorFilter* color_filter, Bitmap* bitmap,
+                          std::shared_ptr<const ColorSpace> const& target_space,
+                          sw_accel::ImageParams* params) {
   // Accelerated configurations: kRGBA/kBGRA textures without a color
   // transform, nearest/linear filtering, every blend mode, optional color
   // filter, a finite transform and a texture whose byte offsets fit the
   // kernel's u32 math. Cubic sampling, exotic texture formats and degenerate
   // textures keep the scalar sampler path.
+  const BitmapSampler sampler(*texture, sampling, x_tile, y_tile, target_space);
   const bool offsets_fit =
-      texture_->RowBytes() >= static_cast<size_t>(texture_->Width()) * 4 &&
-      texture_->RowBytes() * texture_->Height() <= 0xffffffffull;
+      texture->RowBytes() >= static_cast<size_t>(texture->Width()) * 4 &&
+      texture->RowBytes() * texture->Height() <= 0xffffffffull;
   const float matrix[6] = {
       points_to_unit.GetScaleX(),     points_to_unit.GetSkewX(),
       points_to_unit.GetTranslateX(), points_to_unit.GetSkewY(),
@@ -890,58 +923,60 @@ PixmapBrush::PixmapBrush(std::vector<Span> const& spans, Bitmap* bitmap,
   // and store raw memory words, and a texture whose channel order differs
   // from the destination's swaps R/B during the fetch. Unpremul targets keep
   // the scalar path (same gate as the gradient brush).
-  accel_ok_ = sw_accel::SupportsImageMode(blend) && texture_->Width() >= 1 &&
-              texture_->Height() >= 1 && offsets_fit && finite &&
-              !sampling.UseCubic() && SWRenderTarget::IsWritable(bitmap) &&
-              (texture_->GetColorType() == ColorType::kRGBA ||
-               texture_->GetColorType() == ColorType::kBGRA) &&
-              (bitmap->GetColorType() == ColorType::kRGBA ||
-               bitmap->GetColorType() == ColorType::kBGRA) &&
-              bitmap->GetAlphaType() == AlphaType::kPremul_AlphaType &&
-              bitmap_sampler_.ColorTransformIsNoop();
-  if (accel_ok_) {
-    accel_params_.texels = texture_->GetPixelAddr();
-    accel_params_.tex_row_bytes = texture_->RowBytes();
-    accel_params_.tex_width = static_cast<int32_t>(texture_->Width());
-    accel_params_.tex_height = static_cast<int32_t>(texture_->Height());
-    accel_params_.m00 = matrix[0];
-    accel_params_.m01 = matrix[1];
-    accel_params_.m02 = matrix[2];
-    accel_params_.m10 = matrix[3];
-    accel_params_.m11 = matrix[4];
-    accel_params_.m12 = matrix[5];
-    accel_params_.x_tile_mode = static_cast<int32_t>(x_tile_mode);
-    accel_params_.y_tile_mode = static_cast<int32_t>(y_tile_mode);
-    accel_params_.bilinear = sampling.filter == FilterMode::kLinear;
-    accel_params_.tex_bgra =
-        texture_->GetColorType() == ColorType::kBGRA ? 1 : 0;
-    accel_params_.dst_bgra = bitmap->GetColorType() == ColorType::kBGRA ? 1 : 0;
-    // Premul-fold only for kUnpremul textures, exactly like the scalar
-    // brush's CalculateColor (ColorToPMColor on the unpremul sample): a
-    // kOpaque label means the texels are taken as premul already - CBDT
-    // emoji bitmaps ride this branch.
-    accel_params_.src_premul =
-        texture_->GetAlphaType() != AlphaType::kUnpremul_AlphaType;
-    accel_params_.global_alpha = static_cast<uint8_t>(255 * global_alpha);
-    accel_params_.color_filter = {};
-    if (color_filter != nullptr) {
-      auto* base = As_CFB(color_filter);
-      if (base->GetType() == ColorFilterType::kBlend) {
-        auto* blend_cf = static_cast<BlendColorFilter*>(base);
-        accel_params_.color_filter.kind = sw_accel::ColorFilterKind::kBlend;
-        accel_params_.color_filter.blend_color_pm = blend_cf->GetPMColor();
-        accel_params_.color_filter.blend_mode = blend_cf->GetBlendMode();
-      } else {
-        accel_params_.color_filter.kind = sw_accel::ColorFilterKind::kCallback;
-        accel_params_.color_filter.callback =
-            accel_params_.dst_bgra != 0 ? &ApplyColorFilterRowCallbackBGRA
-                                        : &ApplyColorFilterRowCallbackRGBA;
-        accel_params_.color_filter.callback_ctx = color_filter;
-      }
+  const bool ok = texture->Width() >= 1 && texture->Height() >= 1 &&
+                  offsets_fit && finite && !sampling.UseCubic() &&
+                  SWRenderTarget::IsWritable(bitmap) &&
+                  (texture->GetColorType() == ColorType::kRGBA ||
+                   texture->GetColorType() == ColorType::kBGRA) &&
+                  (bitmap->GetColorType() == ColorType::kRGBA ||
+                   bitmap->GetColorType() == ColorType::kBGRA) &&
+                  bitmap->GetAlphaType() == AlphaType::kPremul_AlphaType &&
+                  sampler.ColorTransformIsNoop();
+  if (!ok) {
+    return false;
+  }
+  sw_accel::ImageParams& p = *params;
+  p = {};
+  p.texels = texture->GetPixelAddr();
+  p.tex_row_bytes = texture->RowBytes();
+  p.tex_width = static_cast<int32_t>(texture->Width());
+  p.tex_height = static_cast<int32_t>(texture->Height());
+  p.m00 = matrix[0];
+  p.m01 = matrix[1];
+  p.m02 = matrix[2];
+  p.m10 = matrix[3];
+  p.m11 = matrix[4];
+  p.m12 = matrix[5];
+  p.x_tile_mode = static_cast<int32_t>(x_tile);
+  p.y_tile_mode = static_cast<int32_t>(y_tile);
+  p.bilinear = sampling.filter == FilterMode::kLinear;
+  p.tex_bgra = texture->GetColorType() == ColorType::kBGRA ? 1 : 0;
+  p.dst_bgra = bitmap->GetColorType() == ColorType::kBGRA ? 1 : 0;
+  // Premul-fold only for kUnpremul textures, exactly like the scalar
+  // brush's CalculateColor (ColorToPMColor on the unpremul sample): a
+  // kOpaque label means the texels are taken as premul already - CBDT
+  // emoji bitmaps ride this branch.
+  p.src_premul = texture->GetAlphaType() != AlphaType::kUnpremul_AlphaType;
+  p.global_alpha = static_cast<uint8_t>(255 * global_alpha);
+  p.color_filter = {};
+  if (color_filter != nullptr) {
+    auto* base = As_CFB(color_filter);
+    if (base->GetType() == ColorFilterType::kBlend) {
+      auto* blend_cf = static_cast<BlendColorFilter*>(base);
+      p.color_filter.kind = sw_accel::ColorFilterKind::kBlend;
+      p.color_filter.blend_color_pm = blend_cf->GetPMColor();
+      p.color_filter.blend_mode = blend_cf->GetBlendMode();
+    } else {
+      p.color_filter.kind = sw_accel::ColorFilterKind::kCallback;
+      p.color_filter.callback = p.dst_bgra != 0
+                                    ? &ApplyColorFilterRowCallbackBGRA
+                                    : &ApplyColorFilterRowCallbackRGBA;
+      p.color_filter.callback_ctx = color_filter;
     }
   }
-#endif
+  return true;
 }
+#endif
 
 Color PixmapBrush::CalculateColor(int32_t x, int32_t y) {
   SKITY_TRACE_EVENT(PixmapBrush_CalculateColor);

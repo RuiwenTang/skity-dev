@@ -1540,6 +1540,84 @@ void VariableRunSrcOverCoverKernel(uint8_t* HWY_RESTRICT dst,
   }
 }
 
+// kSrcOver with a per-pixel write-side A8 mask (shader-filled glyph rows):
+// blend each fetched source pixel over dst, then interpolate toward dst by
+// the mask byte. Fuses VariableRunSrcOverKernel + ApplyMaskRunKernel into one
+// pass; the mask expansion mirrors ApplyMaskChunks, with the same narrowing
+// passes so short glyph rows stay vectorized.
+template <class D8>
+static inline size_t VariableSrcOverMaskChunks(
+    D8 d8, uint8_t* HWY_RESTRICT dst, const uint8_t* HWY_RESTRICT src,
+    const uint8_t* HWY_RESTRICT mask_row, size_t px, size_t count) {
+  const hn::Half<D8> d8h;
+  const hn::Rebind<uint16_t, hn::Half<D8>> d16;
+  const hn::CappedTag<uint8_t, 4> d4;
+  const size_t group = hn::Lanes(d8) / 4;
+  const auto k255 = hn::Set(d16, uint16_t{255});
+  const auto mask_idx =
+      hn::And(hn::ShiftRight<2>(hn::Iota(d8, 0)), hn::Set(d8, uint8_t{3}));
+
+  for (; px + group <= count; px += group) {
+    alignas(HWY_MAX_BYTES) uint8_t mask_buf[HWY_MAX_BYTES];
+    for (size_t lane = 0; lane * 4 < group; lane++) {
+      hn::StoreU(hn::LoadU(d4, mask_row + px + lane * 4), d4,
+                 mask_buf + lane * 16);
+    }
+    const auto mask8 = hn::TableLookupBytes(hn::LoadU(d8, mask_buf), mask_idx);
+    const auto m_lo = hn::PromoteTo(d16, hn::LowerHalf(d8h, mask8));
+    const auto m_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, mask8));
+    const auto s8 = hn::LoadU(d8, src + px * 4);
+    const auto d8v = hn::LoadU(d8, dst + px * 4);
+    const auto s_lo = hn::PromoteTo(d16, hn::LowerHalf(d8h, s8));
+    const auto s_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, s8));
+    const auto d_lo = hn::PromoteTo(d16, hn::LowerHalf(d8h, d8v));
+    const auto d_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, d8v));
+    const auto sa8 = BroadcastLaneByte(d8, s8, 3);
+    const auto inv_sa_lo =
+        hn::Sub(k255, hn::PromoteTo(d16, hn::LowerHalf(d8h, sa8)));
+    const auto inv_sa_hi =
+        hn::Sub(k255, hn::PromoteTo(d16, hn::UpperHalf(d8h, sa8)));
+    const auto b_lo = hn::Add(s_lo, RoundMul(d_lo, inv_sa_lo));
+    const auto b_hi = hn::Add(s_hi, RoundMul(d_hi, inv_sa_hi));
+    const auto r_lo = JointLerp(b_lo, d_lo, m_lo);
+    const auto r_hi = JointLerp(b_hi, d_hi, m_hi);
+    hn::StoreU(
+        hn::Combine(d8, hn::TruncateTo(d8h, r_hi), hn::TruncateTo(d8h, r_lo)),
+        d8, dst + px * 4);
+  }
+  return px;
+}
+
+void VariableRunSrcOverMaskKernel(uint8_t* HWY_RESTRICT dst,
+                                  const uint8_t* HWY_RESTRICT src,
+                                  const uint8_t* HWY_RESTRICT mask_row,
+                                  size_t count) {
+  const hn::ScalableTag<uint8_t> d8;
+  size_t px = 0;
+  if (count >= hn::Lanes(d8) / 4) {
+    px = VariableSrcOverMaskChunks(d8, dst, src, mask_row, px, count);
+  }
+  if constexpr (HWY_MAX_BYTES >= 32) {
+    const hn::Half<decltype(d8)> d8h;
+    if (count - px >= hn::Lanes(d8h) / 4) {
+      px = VariableSrcOverMaskChunks(d8h, dst, src, mask_row, px, count);
+    }
+  }
+  if constexpr (HWY_MAX_BYTES >= 64) {
+    const hn::Half<hn::Half<decltype(d8)>> d8q;
+    if (count - px >= hn::Lanes(d8q) / 4) {
+      px = VariableSrcOverMaskChunks(d8q, dst, src, mask_row, px, count);
+    }
+  }
+  uint32_t* dst32 = reinterpret_cast<uint32_t*>(dst);
+  const uint32_t* src32 = reinterpret_cast<const uint32_t*>(src);
+  for (; px < count; px++) {
+    dst32[px] = ApplyCoverage(
+        PorterDuffBlend(src32[px], dst32[px], BlendMode::kSrcOver), dst32[px],
+        mask_row[px]);
+  }
+}
+
 // Write-side constant-coverage interpolation: dst[i] = lerp(dst[i], blended[i],
 // cover) with JointLerp, bit-exact with ApplyCoverage. Lets every non-SrcOver
 // mode serve partial-coverage spans without a per-mode cover kernel family.

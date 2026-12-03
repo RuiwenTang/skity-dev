@@ -382,6 +382,31 @@ bool BlendMaskRect(BlendMode mode, uint32_t src_pm, uint8_t global_alpha,
                    const uint8_t* mask, size_t mask_stride, int32_t width,
                    int32_t height, bool dst_bgra);
 
+// Shader-filled glyph masks: the same dense A8 mask rect contract as
+// BlendMaskRect, but the per-pixel source colors come from the gradient LUT
+// (FillGradientMask; paint alpha and a folded color filter already live in
+// the LUT chain like FillGradientSpans) or the image shader
+// (FillImageMask; the PixmapBrush chain - paint alpha fold, optional color
+// filter on the staged row). Each row is fetched at full coverage and the
+// mask bytes apply as write-side coverage, matching the solid glyph path.
+//
+// Unlike FillGradientSpans these do not defer to the caller when the
+// accelerator is unavailable: a deferred glyph task cannot re-render through
+// the legacy brush, so a bit-exact scalar reference twin runs instead.
+// Returns false only on invalid input or an unsupported gradient type /
+// blend mode. Like BlendMaskRect, the caller must gate on
+// SWContext::AccelEnabled() first.
+bool FillGradientMask(const GradientParams& params, BlendMode mode,
+                      uint8_t* dst_base, size_t row_bytes, int32_t dst_width,
+                      int32_t dst_height, int32_t x, int32_t y,
+                      const uint8_t* mask, size_t mask_stride, int32_t width,
+                      int32_t height, bool dst_bgra);
+
+bool FillImageMask(const ImageParams& params, BlendMode mode, uint8_t* dst_base,
+                   size_t row_bytes, int32_t dst_width, int32_t dst_height,
+                   int32_t x, int32_t y, const uint8_t* mask,
+                   size_t mask_stride, int32_t width, int32_t height);
+
 // Separable 4-byte-per-pixel StackBlur (RGBA or BGRA, premul or unpremul -
 // every byte channel runs identical arithmetic, bit-exact with SWStackBlur).
 // Horizontal blurs rows [y_begin, y_end) from src into dst; vertical blurs
