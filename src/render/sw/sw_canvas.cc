@@ -85,24 +85,28 @@ std::shared_ptr<ColorFilter> ResolveColorFilterForTarget(
 }  // namespace
 
 #ifdef SKITY_SW_ACCEL
-// Fast path: constant-color fills (no shader / color filter) on premul
-// RGBA8888 targets go straight to the SIMD kernels; falls back to the
-// legacy brush when anything is unsupported.
+// Fast path: constant-color fills (no shader; optional color filter folded
+// once into src_pm) on premul RGBA8888 targets go straight to the SIMD
+// kernels; falls back to the legacy brush when anything is unsupported.
 static bool TryAccelerateSolidFill(std::vector<Span> const& spans,
                                    const Paint& paint, bool stroke,
                                    Bitmap* bitmap, const SWContext* context) {
   if (!context->AccelEnabled() || spans.empty() || paint.GetShader() ||
-      paint.GetColorFilter() ||
       !sw_accel::SupportsSolidMode(paint.GetBlendMode()) ||
       bitmap->GetAlphaType() != AlphaType::kPremul_AlphaType ||
       bitmap->GetColorType() != ColorType::kRGBA) {
     return false;
   }
-  // Resolve the fill/stroke color exactly like GenerateBrush's solid branch.
+  // Resolve the fill/stroke color and optional color filter exactly like
+  // MakeBrushDescriptor's solid branch.
   const auto& bitmap_space = bitmap->GetPixmap()->GetColorSpace();
   Color4f color = stroke ? paint.GetStrokeColor(bitmap_space)
                          : paint.GetFillColor(bitmap_space);
   uint32_t src_pm = ColorToPMColor(Color4fToColor(color));
+  if (auto filter =
+          ResolveColorFilterForTarget(paint.GetColorFilter(), bitmap_space)) {
+    src_pm = filter->FilterColor(src_pm);
+  }
   return sw_accel::FillSolidSpans(
       paint.GetBlendMode(), src_pm, bitmap->GetPixelAddr(), bitmap->RowBytes(),
       static_cast<int32_t>(bitmap->Width()),
@@ -305,7 +309,7 @@ void SWCanvas::RasterAndBlend(Path const& path, Matrix const& transform,
     shape.blend = paint.GetBlendMode();
     shape.stroke = stroke;
     shape.clip = CurrentState()->clip;
-    if (!paint.GetShader() && !paint.GetColorFilter() &&
+    if (!paint.GetShader() &&
         bitmap_->GetAlphaType() == AlphaType::kPremul_AlphaType &&
         bitmap_->GetColorType() == ColorType::kRGBA
 #ifdef SKITY_SW_ACCEL
@@ -316,6 +320,13 @@ void SWCanvas::RasterAndBlend(Path const& path, Matrix const& transform,
       const auto& bitmap_space = bitmap_->GetPixmap()->GetColorSpace();
       shape.solid_color = stroke ? paint.GetStrokeColor(bitmap_space)
                                  : paint.GetFillColor(bitmap_space);
+      shape.solid_color_filter =
+          ResolveColorFilterForTarget(paint.GetColorFilter(), bitmap_space);
+      PMColor pm = ColorToPMColor(Color4fToColor(shape.solid_color));
+      if (shape.solid_color_filter) {
+        pm = shape.solid_color_filter->FilterColor(pm);
+      }
+      shape.solid_pm = pm;
     } else {
       shape.paint = paint;
       shape.descriptor = MakeBrushDescriptor(paint, stroke, raster.GetBounds());
@@ -558,18 +569,19 @@ void SWCanvas::BlendShapeTaskSlice(ShapeBlendTask const& shape,
 #ifdef SKITY_SW_ACCEL
     if (context_->AccelEnabled() &&
         sw_accel::FillSolidSpans(
-            shape.blend, ColorToPMColor(Color4fToColor(shape.solid_color)),
-            bitmap_->GetPixelAddr(), bitmap_->RowBytes(),
-            static_cast<int32_t>(bitmap_->Width()),
+            shape.blend, shape.solid_pm, bitmap_->GetPixelAddr(),
+            bitmap_->RowBytes(), static_cast<int32_t>(bitmap_->Width()),
             static_cast<int32_t>(bitmap_->Height()), spans, count)) {
       return;
     }
 #endif
     // Same fallback the serial DoBrush takes for a solid fill: the
-    // resolved color through the plain solid brush (no color filter).
+    // resolved color through the plain solid brush (with resolved color
+    // filter if present).
     std::vector<Span> brush_spans(spans, spans + count);
     auto brush = std::make_unique<SolidColorBrush>(
-        brush_spans, bitmap_, nullptr, shape.blend, shape.solid_color);
+        brush_spans, bitmap_, shape.solid_color_filter.get(), shape.blend,
+        shape.solid_color);
     brush->Brush();
     return;
   }

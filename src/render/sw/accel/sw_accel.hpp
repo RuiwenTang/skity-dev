@@ -206,12 +206,34 @@ bool FillGradientSpans(const GradientParams& params, BlendMode mode,
 // fused kSrc/kSrcOver, variable-src engines for the rest, scalar HSL).
 bool SupportsGradientMode(BlendMode mode);
 
+// Precomputed, POD description of an image-row color filter applied to staged
+// premultiplied ColorType::kRGBA pixels (0xAABBGGRR) between image fetch and
+// destination blend.
+enum class ColorFilterKind : uint8_t {
+  kNone = 0,
+  // BlendColorFilter: PorterDuffBlend(blend_color_pm, pixel, blend_mode),
+  // executed in SIMD through the existing SolidRun* kernels.
+  kBlend = 1,
+  // Arbitrary ColorFilter (Matrix / SRGBGamma / Compose): runs an in-place
+  // row callback on the staged buffer while image fetch and destination blend
+  // stay accelerated.
+  kCallback = 2,
+};
+
+struct ColorFilterParams {
+  ColorFilterKind kind = ColorFilterKind::kNone;
+  uint32_t blend_color_pm = 0;
+  BlendMode blend_mode = BlendMode::kSrcOver;
+  void (*callback)(uint32_t* pixels_mem, size_t count,
+                   const void* ctx) = nullptr;
+  const void* callback_ctx = nullptr;
+};
+
 // Precomputed, POD description of one image draw, built by the software
 // brush from the shader's pixmap, transform and sampling options. The
 // kernel reproduces the legacy PixmapBrush chain bit-exactly (the sampled
-// color, its premul fold, the coverage fold and the blend), so accelerated
-// and legacy output are identical - unlike the gradient LUT, there is no
-// rounding headroom.
+// color, its premul fold, the global-alpha fold, the optional color filter,
+// and the write-side coverage blend).
 struct ImageParams {
   // Texture base pointer, ColorType::kRGBA memory (bytes [R, G, B, A],
   // little-endian u32 0xAABBGGRR) with tex_row_bytes stride.
@@ -239,16 +261,21 @@ struct ImageParams {
   // Defaults to opaque so a zero-initialized params struct renders like the
   // legacy brushes.
   uint8_t global_alpha = 255;
+  // Optional color filter applied after the paint-alpha fold and before
+  // blending into the destination.
+  ColorFilterParams color_filter = {};
 };
 
-// Returns true when FillImageSpans supports the blend mode (kSrc/kSrcOver).
+// Returns true when FillImageSpans supports the blend mode (every mode:
+// fused kSrc/kSrcOver and 1:1 blits, variable-src engines for the rest,
+// scalar HSL).
 bool SupportsImageMode(BlendMode mode);
 
-// Fills a span list with image colors fetched per pixel (nearest or bilinear
-// filtering) and blended with the given mode. Destination contract is the
-// same as FillSolidSpans (premul ColorType::kRGBA; spans clamped to the
-// surface). Bit-exact with the legacy scalar brush for every supported
-// configuration; kSrc / kSrcOver only.
+// Fills a span list with image colors fetched per pixel (1:1 blit fast path
+// when eligible, otherwise nearest or bilinear filtering), optionally passed
+// through params.color_filter, and blended with the given mode (write-side
+// coverage for every mode). Destination contract is the same as FillSolidSpans
+// (premul ColorType::kRGBA; spans clamped to the surface).
 //
 // Like FillSolidSpans, the caller must gate on SWContext::AccelEnabled()
 // first. Returns
@@ -259,16 +286,15 @@ bool FillImageSpans(const ImageParams& params, BlendMode mode,
                     uint8_t* dst_base, size_t row_bytes, int32_t width,
                     int32_t height, const Span* spans, size_t span_count);
 
-// Blends a dense A8 glyph mask with a constant premul color: each mask byte
-// is the pixel coverage, folded with global_alpha via MulDiv255Round and
-// then into the color via MulDiv255Round (both rounding, exactly like the
-// scalar brush; RoundMul(c, 255) == c keeps full-coverage lanes at the raw
-// color), then blended with the given mode. The rect is clipped to the
-// destination surface bounds; the
-// mask pointer must cover [0, width) x [0, height) of the rect AFTER the
-// clip (the caller shifts it, or lets this function do it - pass the
-// unclipped rect and the mask covering it). kSrc / kSrcOver only; other
-// modes go through the scalar mask blend. Like FillSolidSpans, the caller
+// Blends a dense A8 glyph mask with a constant premul color: global_alpha
+// folds into the color at the color level, the blend runs at full coverage,
+// and each mask byte interpolates the blended result with the destination
+// (write-side coverage, matching BlendGlyphMaskRect). The rect is clipped to
+// the destination surface bounds; the mask pointer must cover [0, width) x
+// [0, height) of the rect AFTER the clip (the caller shifts it, or lets this
+// function do it - pass the unclipped rect and the mask covering it).
+// Supports every blend mode: kSrc/kSrcOver through fused kernels, the rest
+// through staged blend + mask interpolation. Like FillSolidSpans, the caller
 // must gate on SWContext::AccelEnabled() first.
 bool BlendMaskRect(BlendMode mode, uint32_t src_pm, uint8_t global_alpha,
                    uint8_t* dst_base, size_t row_bytes, int32_t dst_width,

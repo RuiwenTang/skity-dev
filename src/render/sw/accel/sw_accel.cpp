@@ -68,6 +68,10 @@ HWY_EXPORT(GradientRunConicalGeneralSrcOverKernel);
 HWY_EXPORT(GradientRunConicalRadialSrcOverKernel);
 HWY_EXPORT(GradientRunConicalStripSrcOverKernel);
 
+HWY_EXPORT(VariableRunSrcOverKernel);
+HWY_EXPORT(VariableRunSrcOverCoverKernel);
+HWY_EXPORT(ApplyCoverRunKernel);
+HWY_EXPORT(PrepareBlitRowKernel);
 HWY_EXPORT(VariableRunDstOverKernel);
 HWY_EXPORT(VariableRunSrcInKernel);
 HWY_EXPORT(VariableRunDstInKernel);
@@ -95,6 +99,7 @@ HWY_EXPORT(ImageRunLinearSrcKernel);
 HWY_EXPORT(ImageRunNearestSrcOverKernel);
 HWY_EXPORT(ImageRunLinearSrcOverKernel);
 
+HWY_EXPORT(ApplyMaskRunKernel);
 HWY_EXPORT(MaskRunSrcKernel);
 HWY_EXPORT(MaskRunSrcOverKernel);
 
@@ -152,9 +157,17 @@ GradientKernelFn SelectGradientKernel(const GradientParams& params,
 // per-pixel-src engines. Mirrors the solid mode table one-for-one, with the
 // constant src alpha replaced by each pixel's own.
 using VariableKernelFn = void (*)(uint8_t*, const uint8_t*, size_t);
+using VariableCoverKernelFn = void (*)(uint8_t*, const uint8_t*, size_t,
+                                       uint32_t);
+using ApplyCoverFn = void (*)(uint8_t*, const uint8_t*, size_t, uint32_t);
+using PrepareBlitRowFn = void (*)(uint8_t*, const uint8_t*, size_t, bool,
+                                  uint32_t);
+using ApplyMaskFn = void (*)(uint8_t*, const uint8_t*, const uint8_t*, size_t);
 
 VariableKernelFn SelectVariableKernel(BlendMode mode) {
   switch (mode) {
+    case BlendMode::kSrcOver:
+      return HWY_DYNAMIC_DISPATCH(VariableRunSrcOverKernel);
     case BlendMode::kDstOver:
       return HWY_DYNAMIC_DISPATCH(VariableRunDstOverKernel);
     case BlendMode::kSrcIn:
@@ -702,28 +715,44 @@ bool ValidateMasks() {
     mask[i] = kEdgeValues[(i * 7) % 6];
   }
   for (BlendMode mode : {BlendMode::kSrc, BlendMode::kSrcOver}) {
-    // The runtime gate keeps kSrc on full masks (its kernel stores the
-    // color without a coverage interpolation); SrcOver exercises every
-    // coverage edge through the write-side interpolation.
-    uint8_t mode_mask[71];
-    for (size_t i = 0; i < sizeof(mode_mask); i++) {
-      mode_mask[i] = mode == BlendMode::kSrc ? 255 : mask[i];
-    }
+    // Both kSrc and kSrcOver exercise every coverage edge through write-side
+    // interpolation.
     MaskKernelFn kernel = SelectMaskKernel(mode);
     for (uint32_t alpha : {255u, 128u}) {
       uint32_t dst[71];
       uint32_t expect[71];
       for (size_t i = 0; i < 71; i++) {
         dst[i] = ColorToPMColor(static_cast<uint32_t>(i * 2654435761u));
-        expect[i] = ReferenceMaskBlend(mode, 0xff204060u, mode_mask[i],
+        expect[i] = ReferenceMaskBlend(mode, 0xff204060u, mask[i],
                                        static_cast<uint8_t>(alpha), dst[i]);
       }
-      kernel(reinterpret_cast<uint8_t*>(dst), mode_mask, 71, 0xff204060u,
-             alpha);
+      kernel(reinterpret_cast<uint8_t*>(dst), mask, 71, 0xff204060u, alpha);
       for (size_t i = 0; i < 71; i++) {
         if (dst[i] != expect[i]) {
           return false;
         }
+      }
+    }
+  }
+  {
+    // ApplyMaskRunKernel: per-pixel A8 interpolation for all non-Src/SrcOver
+    // mask blends.
+    ApplyMaskFn apply_mask = HWY_DYNAMIC_DISPATCH(ApplyMaskRunKernel);
+    uint32_t dst[71];
+    uint32_t blended[71];
+    uint32_t expect[71];
+    for (size_t i = 0; i < 71; i++) {
+      dst[i] = ColorToPMColor(static_cast<uint32_t>(i * 2654435761u));
+      blended[i] =
+          ColorToPMColor(static_cast<uint32_t>((i + 17) * 1597334677u));
+      expect[i] = PMColorSwapRB(ApplyCoverage(PMColorSwapRB(blended[i]),
+                                              PMColorSwapRB(dst[i]), mask[i]));
+    }
+    apply_mask(reinterpret_cast<uint8_t*>(dst),
+               reinterpret_cast<const uint8_t*>(blended), mask, 71);
+    for (size_t i = 0; i < 71; i++) {
+      if (dst[i] != expect[i]) {
+        return false;
       }
     }
   }
@@ -816,6 +845,87 @@ void ValidateOnce() {
             return;
           }
           out[i] = dst[i];
+        }
+      }
+    }
+  }
+  {
+    // ApplyCoverRunKernel: write-side constant-coverage interpolation used by
+    // non-SrcOver solid, gradient and image paths.
+    ApplyCoverFn apply_cover = HWY_DYNAMIC_DISPATCH(ApplyCoverRunKernel);
+    uint32_t blended[71];
+    for (size_t i = 0; i < 71; i++) {
+      blended[i] =
+          ColorToPMColor(static_cast<uint32_t>((i + 13) * 2246822519u));
+    }
+    for (uint32_t cover : {0u, 1u, 64u, 128u, 254u, 255u}) {
+      memcpy(out, dst, sizeof(out));
+      apply_cover(reinterpret_cast<uint8_t*>(out),
+                  reinterpret_cast<const uint8_t*>(blended), 71, cover);
+      for (size_t i = 0; i < 71; i++) {
+        const uint32_t expect = PMColorSwapRB(
+            ApplyCoverage(PMColorSwapRB(blended[i]), PMColorSwapRB(dst[i]),
+                          static_cast<uint8_t>(cover)));
+        if (out[i] != expect) {
+          return;
+        }
+      }
+    }
+  }
+  {
+    // VariableRunSrcOverKernel / VariableRunSrcOverCoverKernel /
+    // PrepareBlitRowKernel: used by 1:1 image blits and staged color filters.
+    VariableKernelFn var_src_over =
+        HWY_DYNAMIC_DISPATCH(VariableRunSrcOverKernel);
+    VariableCoverKernelFn var_src_over_cover =
+        HWY_DYNAMIC_DISPATCH(VariableRunSrcOverCoverKernel);
+    PrepareBlitRowFn prepare_row = HWY_DYNAMIC_DISPATCH(PrepareBlitRowKernel);
+    uint32_t var_src[71];
+    for (size_t i = 0; i < 71; i++) {
+      var_src[i] = PMColorSwapRB(srcs[i % 5]);
+    }
+    memcpy(out, dst, sizeof(out));
+    var_src_over(reinterpret_cast<uint8_t*>(out),
+                 reinterpret_cast<const uint8_t*>(var_src), 71);
+    for (size_t i = 0; i < 71; i++) {
+      if (out[i] != ReferenceBlend(BlendMode::kSrcOver,
+                                   PMColorSwapRB(var_src[i]), dst[i], 255)) {
+        return;
+      }
+    }
+    for (uint32_t cover : {0u, 1u, 128u, 254u}) {
+      memcpy(out, dst, sizeof(out));
+      var_src_over_cover(reinterpret_cast<uint8_t*>(out),
+                         reinterpret_cast<const uint8_t*>(var_src), 71, cover);
+      for (size_t i = 0; i < 71; i++) {
+        if (out[i] != ReferenceBlend(BlendMode::kSrcOver,
+                                     PMColorSwapRB(var_src[i]), dst[i],
+                                     static_cast<uint8_t>(cover))) {
+          return;
+        }
+      }
+    }
+    uint32_t raw_tex[71];
+    for (size_t i = 0; i < 71; i++) {
+      raw_tex[i] = static_cast<uint32_t>(i * 2654435761u + 0x10203040u);
+    }
+    for (bool src_premul : {false, true}) {
+      for (uint32_t ga : {255u, 128u, 0u}) {
+        prepare_row(reinterpret_cast<uint8_t*>(out),
+                    reinterpret_cast<const uint8_t*>(raw_tex), 71, src_premul,
+                    ga);
+        const uint32_t opacity = ColorSetARGB(ga, ga, ga, ga);
+        for (size_t i = 0; i < 71; i++) {
+          uint32_t expect = PMColorSwapRB(raw_tex[i]);
+          if (!src_premul) {
+            expect = ColorToPMColor(expect);
+          }
+          if (ga != 255) {
+            expect = PMColorMul(expect, opacity);
+          }
+          if (out[i] != PMColorSwapRB(expect)) {
+            return;
+          }
         }
       }
     }
@@ -1148,6 +1258,144 @@ bool ValidateGradientModes() {
   return true;
 }
 
+constexpr int32_t kStagedChunk = 512;
+constexpr int32_t kMaxExactBlitCoord = 16384;
+
+bool IsPowerOfTwo(int32_t v) { return v > 0 && (v & (v - 1)) == 0; }
+
+bool CanBlit1To1(const ImageParams& p, int32_t& out_dx, int32_t& out_dy) {
+  if (p.m01 != 0.f || p.m10 != 0.f) {
+    return false;
+  }
+  if (p.tex_width > kMaxExactBlitCoord || p.tex_height > kMaxExactBlitCoord) {
+    return false;
+  }
+  const float w = static_cast<float>(p.tex_width);
+  const float h = static_cast<float>(p.tex_height);
+  const float dx_f = p.m02 * w;
+  const float dy_f = p.m12 * h;
+  if (!std::isfinite(dx_f) || !std::isfinite(dy_f)) {
+    return false;
+  }
+  const int32_t dx = static_cast<int32_t>(std::lround(dx_f));
+  const int32_t dy = static_cast<int32_t>(std::lround(dy_f));
+  if (std::abs(dx) > kMaxExactBlitCoord || std::abs(dy) > kMaxExactBlitCoord) {
+    return false;
+  }
+  if (!p.bilinear) {
+    if (std::abs(p.m00 * w - 1.f) > 1e-6f ||
+        std::abs(p.m11 * h - 1.f) > 1e-6f ||
+        std::abs(dx_f - static_cast<float>(dx)) > 1e-4f ||
+        std::abs(dy_f - static_cast<float>(dy)) > 1e-4f) {
+      return false;
+    }
+    out_dx = dx;
+    out_dy = dy;
+    return true;
+  }
+  // Bilinear sampling evaluates floor(u * w - 0.5) and truncates mixed * 255:
+  // when w and h are powers of two and the scale/translate are exact
+  // reciprocals of w and h, u * w - 0.5 is an exact integer (zero fractional
+  // weight), so the 1:1 texel read is bit-exact with SampleUnitLinear.
+  if (!IsPowerOfTwo(p.tex_width) || !IsPowerOfTwo(p.tex_height)) {
+    return false;
+  }
+  if (p.m00 != 1.f / w || p.m11 != 1.f / h ||
+      p.m02 != static_cast<float>(dx) / w ||
+      p.m12 != static_cast<float>(dy) / h) {
+    return false;
+  }
+  out_dx = dx;
+  out_dy = dy;
+  return true;
+}
+
+bool ValidateColorFilterParams(const ColorFilterParams& cf) {
+  if (cf.kind == ColorFilterKind::kNone) {
+    return true;
+  }
+  if (cf.kind == ColorFilterKind::kBlend) {
+    return SelectRunKernel(cf.blend_mode) != nullptr;
+  }
+  if (cf.kind == ColorFilterKind::kCallback) {
+    return cf.callback != nullptr;
+  }
+  return false;
+}
+
+void ApplyColorFilterRow(uint32_t* pixels_mem, size_t count,
+                         const ColorFilterParams& cf) {
+  if (cf.kind == ColorFilterKind::kBlend) {
+    RunKernelFn kernel = SelectRunKernel(cf.blend_mode);
+    kernel(reinterpret_cast<uint8_t*>(pixels_mem), count, cf.blend_color_pm);
+  } else if (cf.kind == ColorFilterKind::kCallback) {
+    cf.callback(pixels_mem, count, cf.callback_ctx);
+  }
+}
+
+void BlendClearSpan(uint8_t* dst, int32_t len, uint32_t cover,
+                    ApplyCoverFn apply_cover) {
+  if (cover == 255) {
+    memset(dst, 0, static_cast<size_t>(len) * 4);
+    return;
+  }
+  alignas(64) uint32_t zeros[kStagedChunk] = {};
+  for (int32_t off = 0; off < len; off += kStagedChunk) {
+    const size_t n = static_cast<size_t>(std::min(kStagedChunk, len - off));
+    apply_cover(dst + static_cast<size_t>(off) * 4,
+                reinterpret_cast<const uint8_t*>(zeros), n, cover);
+  }
+}
+
+void BlendStagedChunk(BlendMode mode, uint8_t* dst, const uint8_t* src,
+                      size_t n, uint32_t cover, VariableKernelFn variable,
+                      VariableKernelFn var_src_over,
+                      VariableCoverKernelFn var_src_over_cover,
+                      ApplyCoverFn apply_cover) {
+  if (mode == BlendMode::kSrc) {
+    if (cover == 255) {
+      memcpy(dst, src, n * 4);
+    } else {
+      apply_cover(dst, src, n, cover);
+    }
+    return;
+  }
+  if (mode == BlendMode::kSrcOver) {
+    if (cover == 255) {
+      var_src_over(dst, src, n);
+    } else {
+      var_src_over_cover(dst, src, n, cover);
+    }
+    return;
+  }
+  const bool hsl = mode >= BlendMode::kHue;
+  if (cover == 255) {
+    if (hsl) {
+      uint32_t* dst32 = reinterpret_cast<uint32_t*>(dst);
+      const uint32_t* src32 = reinterpret_cast<const uint32_t*>(src);
+      for (size_t k = 0; k < n; k++) {
+        dst32[k] = PMColorSwapRB(PorterDuffBlend(
+            PMColorSwapRB(src32[k]), PMColorSwapRB(dst32[k]), mode));
+      }
+    } else {
+      variable(dst, src, n);
+    }
+    return;
+  }
+  alignas(64) uint32_t blended[kStagedChunk];
+  memcpy(blended, dst, n * 4);
+  if (hsl) {
+    const uint32_t* src32 = reinterpret_cast<const uint32_t*>(src);
+    for (size_t k = 0; k < n; k++) {
+      blended[k] = PMColorSwapRB(PorterDuffBlend(
+          PMColorSwapRB(src32[k]), PMColorSwapRB(blended[k]), mode));
+    }
+  } else {
+    variable(reinterpret_cast<uint8_t*>(blended), src, n);
+  }
+  apply_cover(dst, reinterpret_cast<const uint8_t*>(blended), n, cover);
+}
+
 }  // namespace
 
 bool Validate() {
@@ -1176,21 +1424,12 @@ bool FillSolidSpans(BlendMode mode, uint32_t src_pm, uint8_t* dst_base,
   if (!Available()) {
     return false;
   }
+  if (mode == BlendMode::kDst) {
+    return true;
+  }
   RunKernelFn kernel = SelectRunKernel(mode);
   if (kernel == nullptr) {
     return false;
-  }
-  // Write-side coverage: partial-coverage spans of non-SrcOver modes blend
-  // on the scalar path (SWRenderTarget interpolates the blended result with
-  // the destination; only the SrcOver kernels carry that interpolation).
-  // Full-coverage spans keep the plain kernels (the interpolation is the
-  // identity at coverage 255).
-  if (mode != BlendMode::kSrcOver) {
-    for (size_t i = 0; i < span_count; i++) {
-      if (spans[i].cover != 255) {
-        return false;
-      }
-    }
   }
   // The cast resolves the Caller -> function pointer conversion before the
   // conditional: MSVC rejects a conditional whose operands are a Highway
@@ -1200,6 +1439,14 @@ bool FillSolidSpans(BlendMode mode, uint32_t src_pm, uint8_t* dst_base,
           ? static_cast<CoverKernelFn>(
                 HWY_DYNAMIC_DISPATCH(SolidRunSrcOverCoverKernel))
           : nullptr;
+  ApplyCoverFn apply_cover =
+      mode != BlendMode::kSrcOver
+          ? static_cast<ApplyCoverFn>(HWY_DYNAMIC_DISPATCH(ApplyCoverRunKernel))
+          : nullptr;
+  const bool needs_dst_copy =
+      mode != BlendMode::kClear && mode != BlendMode::kSrc;
+  alignas(64) uint32_t blended[kStagedChunk];
+
   for (size_t i = 0; i < span_count; i++) {
     int32_t x = spans[i].x;
     int32_t y = spans[i].y;
@@ -1218,20 +1465,43 @@ bool FillSolidSpans(BlendMode mode, uint32_t src_pm, uint8_t* dst_base,
       continue;
     }
     int32_t cover = spans[i].cover;
-    if (cover < 0) {
-      cover = 0;
-    } else if (cover > 255) {
+    if (cover <= 0) {
+      continue;
+    }
+    if (cover > 255) {
       cover = 255;
     }
     uint8_t* dst = dst_base + static_cast<size_t>(y) * row_bytes +
                    static_cast<size_t>(x) * 4;
-    if (src_over_cover != nullptr && cover != 255) {
+    if (cover == 255) {
+      kernel(dst, static_cast<size_t>(len), src_pm);
+    } else if (src_over_cover != nullptr) {
       // Write-side SrcOver: blend the full color, then interpolate with the
       // destination.
       src_over_cover(dst, static_cast<size_t>(len), src_pm,
                      static_cast<uint32_t>(cover));
+    } else if (len < 4) {
+      // Short AA edge spans (1-3 pixels): avoid staging copy + indirect hops.
+      uint32_t* dst32 = reinterpret_cast<uint32_t*>(dst);
+      for (int32_t k = 0; k < len; k++) {
+        const uint32_t d_pm = PMColorSwapRB(dst32[k]);
+        dst32[k] =
+            PMColorSwapRB(ApplyCoverage(PorterDuffBlend(src_pm, d_pm, mode),
+                                        d_pm, static_cast<uint8_t>(cover)));
+      }
     } else {
-      kernel(dst, static_cast<size_t>(len), src_pm);
+      // Write-side coverage for non-SrcOver modes: blend into a staged chunk
+      // through the mode's SIMD kernel, then interpolate toward dst.
+      for (int32_t off = 0; off < len; off += kStagedChunk) {
+        const size_t n = static_cast<size_t>(std::min(kStagedChunk, len - off));
+        uint8_t* dst_chunk = dst + static_cast<size_t>(off) * 4;
+        if (needs_dst_copy) {
+          memcpy(blended, dst_chunk, n * 4);
+        }
+        kernel(reinterpret_cast<uint8_t*>(blended), n, src_pm);
+        apply_cover(dst_chunk, reinterpret_cast<const uint8_t*>(blended), n,
+                    static_cast<uint32_t>(cover));
+      }
     }
   }
   return true;
@@ -1368,18 +1638,6 @@ bool FillGradientSpans(const GradientParams& params, BlendMode mode,
   if (mode == BlendMode::kDst) {
     return true;
   }
-  // Write-side coverage: partial-coverage spans of non-SrcOver modes blend
-  // on the scalar path (SWRenderTarget interpolates the blended result with
-  // the destination - the folded-src form below is only exact for SrcOver).
-  // Full-coverage spans keep the kernels (the interpolation is the identity
-  // at coverage 255).
-  if (mode != BlendMode::kSrcOver) {
-    for (size_t i = 0; i < span_count; i++) {
-      if (spans[i].cover != 255) {
-        return false;
-      }
-    }
-  }
   const bool fused = mode == BlendMode::kSrc || mode == BlendMode::kSrcOver;
   GradientKernelFn kernel = nullptr;
   if (fused) {
@@ -1388,9 +1646,9 @@ bool FillGradientSpans(const GradientParams& params, BlendMode mode,
       return false;
     }
   }
-  // The remaining modes fetch each span row into a dense color buffer with
-  // the kSrc kernels and blend it through the variable-src engines; the
-  // cross-channel HSL modes keep a scalar blend (no interleaved-lane engine).
+  // The remaining modes (and partial-coverage kSrc) fetch each span row into a
+  // dense color buffer with the kSrc fetch kernels and blend it through the
+  // variable-src engines + write-side coverage interpolation.
   const bool hsl = !fused && mode >= BlendMode::kHue;
   VariableKernelFn variable = nullptr;
   if (!fused && !hsl && mode != BlendMode::kClear) {
@@ -1399,18 +1657,21 @@ bool FillGradientSpans(const GradientParams& params, BlendMode mode,
       return false;
     }
   }
-  const bool fetch = !fused && mode != BlendMode::kClear;
   GradientKernelFn fetch_kernel = nullptr;
-  if (fetch) {
-    // Reuse the fused-kSrc selector: the fetch only needs the type's kernel.
+  if (mode != BlendMode::kClear && mode != BlendMode::kSrcOver) {
     fetch_kernel = SelectGradientKernel(params, BlendMode::kSrc);
     if (fetch_kernel == nullptr) {
       return false;
     }
   }
+  VariableKernelFn var_src_over =
+      HWY_DYNAMIC_DISPATCH(VariableRunSrcOverKernel);
+  VariableCoverKernelFn var_src_over_cover =
+      HWY_DYNAMIC_DISPATCH(VariableRunSrcOverCoverKernel);
+  ApplyCoverFn apply_cover = HWY_DYNAMIC_DISPATCH(ApplyCoverRunKernel);
+
   // Stack staging for the dense color rows; long spans fetch and blend in
   // chunks so the buffer stays fixed-size.
-  constexpr int32_t kStagedChunk = 512;
   alignas(64) uint32_t staged[kStagedChunk];
 
   for (size_t i = 0; i < span_count; i++) {
@@ -1430,35 +1691,29 @@ bool FillGradientSpans(const GradientParams& params, BlendMode mode,
     if (len <= 0) {
       continue;
     }
-    // The brush folds the span cover with MulDiv255Round against the brush's
-    // global alpha; the gradient brushes always pass global alpha 1.0, so
-    // the folded value is the raw cover.
     const uint32_t cover = static_cast<uint32_t>(spans[i].cover) & 0xffu;
+    if (cover == 0) {
+      continue;
+    }
     uint8_t* dst = dst_base + static_cast<size_t>(y) * row_bytes +
                    static_cast<size_t>(x) * 4;
     if (mode == BlendMode::kClear) {
-      memset(dst, 0, static_cast<size_t>(len) * 4);
+      BlendClearSpan(dst, len, cover, apply_cover);
       continue;
     }
-    if (fused) {
+    if (fused && (mode == BlendMode::kSrcOver || cover == 255)) {
       kernel(dst, &params, x, y, static_cast<size_t>(len), cover);
       continue;
     }
     for (int32_t off = 0; off < len; off += kStagedChunk) {
-      const int32_t n = std::min(kStagedChunk, len - off);
-      fetch_kernel(reinterpret_cast<uint8_t*>(staged), &params, x + off, y,
-                   static_cast<size_t>(n), cover);
-      uint32_t* dst32 = reinterpret_cast<uint32_t*>(dst) + off;
-      if (hsl) {
-        for (int32_t k = 0; k < n; k++) {
-          dst32[k] = PMColorSwapRB(PorterDuffBlend(
-              PMColorSwapRB(staged[k]), PMColorSwapRB(dst32[k]), mode));
-        }
-      } else {
-        variable(reinterpret_cast<uint8_t*>(dst32),
-                 reinterpret_cast<const uint8_t*>(staged),
-                 static_cast<size_t>(n));
-      }
+      const size_t n = static_cast<size_t>(std::min(kStagedChunk, len - off));
+      // Fetch at full coverage (paint alpha still folds at color level);
+      // BlendStagedChunk applies write-side coverage interpolation.
+      fetch_kernel(reinterpret_cast<uint8_t*>(staged), &params, x + off, y, n,
+                   255);
+      BlendStagedChunk(mode, dst + static_cast<size_t>(off) * 4,
+                       reinterpret_cast<const uint8_t*>(staged), n, cover,
+                       variable, var_src_over, var_src_over_cover, apply_cover);
     }
   }
   return true;
@@ -1472,7 +1727,9 @@ bool SupportsGradientMode(BlendMode mode) {
 }
 
 bool SupportsImageMode(BlendMode mode) {
-  return mode == BlendMode::kSrc || mode == BlendMode::kSrcOver;
+  // Every mode is served: 1:1 blits and fused kSrc/kSrcOver directly, the
+  // rest through staged fetch + variable-src engines (and scalar HSL).
+  return mode <= BlendMode::kLastMode;
 }
 
 bool FillImageSpans(const ImageParams& params, BlendMode mode,
@@ -1483,23 +1740,13 @@ bool FillImageSpans(const ImageParams& params, BlendMode mode,
   if (!Available()) {
     return false;
   }
-  ImageKernelFn kernel = SelectImageKernel(params, mode);
-  if (kernel == nullptr) {
+  if (!SupportsImageMode(mode) ||
+      !ValidateColorFilterParams(params.color_filter)) {
     return false;
   }
-  // Write-side coverage: partial-coverage spans of non-SrcOver modes blend
-  // on the scalar path (SWRenderTarget interpolates the blended result with
-  // the destination - the folded-src form below is only exact for SrcOver).
-  // Full-coverage spans keep the kernels (the interpolation is the identity
-  // at coverage 255).
-  if (mode != BlendMode::kSrcOver) {
-    for (size_t i = 0; i < span_count; i++) {
-      if (spans[i].cover != 255) {
-        return false;
-      }
-    }
+  if (mode == BlendMode::kDst) {
+    return true;
   }
-
   // The caller (PixmapBrush) validates its configuration before building the
   // params; re-check the invariants the kernel itself relies on (the u32
   // offset math needs the texture to fit, and non-finite matrix entries
@@ -1518,6 +1765,39 @@ bool FillImageSpans(const ImageParams& params, BlendMode mode,
       return false;
     }
   }
+
+  const bool has_filter = params.color_filter.kind != ColorFilterKind::kNone;
+  const bool fused_mode =
+      !has_filter && (mode == BlendMode::kSrc || mode == BlendMode::kSrcOver);
+  ImageKernelFn fused_kernel =
+      fused_mode ? SelectImageKernel(params, mode) : nullptr;
+  ImageKernelFn fetch_kernel = mode != BlendMode::kClear
+                                   ? SelectImageKernel(params, BlendMode::kSrc)
+                                   : nullptr;
+  const bool hsl = mode >= BlendMode::kHue;
+  VariableKernelFn variable = nullptr;
+  if (mode != BlendMode::kClear && mode != BlendMode::kSrc &&
+      mode != BlendMode::kSrcOver && !hsl) {
+    variable = SelectVariableKernel(mode);
+    if (variable == nullptr) {
+      return false;
+    }
+  }
+  VariableKernelFn var_src_over =
+      HWY_DYNAMIC_DISPATCH(VariableRunSrcOverKernel);
+  VariableCoverKernelFn var_src_over_cover =
+      HWY_DYNAMIC_DISPATCH(VariableRunSrcOverCoverKernel);
+  ApplyCoverFn apply_cover = HWY_DYNAMIC_DISPATCH(ApplyCoverRunKernel);
+  PrepareBlitRowFn prepare_row = HWY_DYNAMIC_DISPATCH(PrepareBlitRowKernel);
+
+  int32_t blit_dx = 0;
+  int32_t blit_dy = 0;
+  const bool can_blit_1to1 = CanBlit1To1(params, blit_dx, blit_dy);
+  const bool direct_texel_src =
+      params.src_premul && params.global_alpha == 255 && !has_filter;
+
+  alignas(64) uint32_t staged[kStagedChunk];
+
   for (size_t i = 0; i < span_count; i++) {
     int32_t x = spans[i].x;
     int32_t y = spans[i].y;
@@ -1535,13 +1815,80 @@ bool FillImageSpans(const ImageParams& params, BlendMode mode,
     if (len <= 0) {
       continue;
     }
-    // The kernel folds the paint alpha (params) and then the raw span cover,
-    // each with MulDiv255Round - the same sequential chain as the scalar
-    // brush's BrushH.
     const uint32_t cover = static_cast<uint32_t>(spans[i].cover) & 0xffu;
-    kernel(dst_base + static_cast<size_t>(y) * row_bytes +
-               static_cast<size_t>(x) * 4,
-           &params, x, y, static_cast<size_t>(len), cover);
+    if (cover == 0) {
+      continue;
+    }
+    uint8_t* dst = dst_base + static_cast<size_t>(y) * row_bytes +
+                   static_cast<size_t>(x) * 4;
+    if (mode == BlendMode::kClear) {
+      BlendClearSpan(dst, len, cover, apply_cover);
+      continue;
+    }
+
+    const bool span_1to1 = can_blit_1to1 && x >= 0 &&
+                           x + len <= kMaxExactBlitCoord && y >= 0 &&
+                           y < kMaxExactBlitCoord && x + blit_dx >= 0 &&
+                           x + len + blit_dx <= params.tex_width &&
+                           y + blit_dy >= 0 && y + blit_dy < params.tex_height;
+    if (span_1to1) {
+      const uint8_t* src_row =
+          params.texels +
+          static_cast<size_t>(y + blit_dy) * params.tex_row_bytes +
+          static_cast<size_t>(x + blit_dx) * 4;
+      if (direct_texel_src) {
+        if (cover == 255) {
+          BlendStagedChunk(mode, dst, src_row, static_cast<size_t>(len), 255,
+                           variable, var_src_over, var_src_over_cover,
+                           apply_cover);
+        } else {
+          for (int32_t off = 0; off < len; off += kStagedChunk) {
+            const size_t n =
+                static_cast<size_t>(std::min(kStagedChunk, len - off));
+            BlendStagedChunk(mode, dst + static_cast<size_t>(off) * 4,
+                             src_row + static_cast<size_t>(off) * 4, n, cover,
+                             variable, var_src_over, var_src_over_cover,
+                             apply_cover);
+          }
+        }
+        continue;
+      }
+      for (int32_t off = 0; off < len; off += kStagedChunk) {
+        const size_t n = static_cast<size_t>(std::min(kStagedChunk, len - off));
+        const uint8_t* src_chunk = src_row + static_cast<size_t>(off) * 4;
+        if (params.src_premul && params.global_alpha == 255) {
+          memcpy(staged, src_chunk, n * 4);
+        } else {
+          prepare_row(reinterpret_cast<uint8_t*>(staged), src_chunk, n,
+                      params.src_premul, params.global_alpha);
+        }
+        if (has_filter) {
+          ApplyColorFilterRow(staged, n, params.color_filter);
+        }
+        BlendStagedChunk(mode, dst + static_cast<size_t>(off) * 4,
+                         reinterpret_cast<const uint8_t*>(staged), n, cover,
+                         variable, var_src_over, var_src_over_cover,
+                         apply_cover);
+      }
+      continue;
+    }
+
+    if (fused_kernel != nullptr &&
+        (mode == BlendMode::kSrcOver || cover == 255)) {
+      fused_kernel(dst, &params, x, y, static_cast<size_t>(len), cover);
+      continue;
+    }
+    for (int32_t off = 0; off < len; off += kStagedChunk) {
+      const size_t n = static_cast<size_t>(std::min(kStagedChunk, len - off));
+      fetch_kernel(reinterpret_cast<uint8_t*>(staged), &params, x + off, y, n,
+                   255);
+      if (has_filter) {
+        ApplyColorFilterRow(staged, n, params.color_filter);
+      }
+      BlendStagedChunk(mode, dst + static_cast<size_t>(off) * 4,
+                       reinterpret_cast<const uint8_t*>(staged), n, cover,
+                       variable, var_src_over, var_src_over_cover, apply_cover);
+    }
   }
   return true;
 }
@@ -1556,21 +1903,12 @@ bool BlendMaskRect(BlendMode mode, uint32_t src_pm, uint8_t global_alpha,
   if (!Available()) {
     return false;
   }
-  MaskKernelFn kernel = SelectMaskKernel(mode);
-  if (kernel == nullptr || mask == nullptr || width < 0 || height < 0) {
+  if (mask == nullptr || width < 0 || height < 0 ||
+      mode > BlendMode::kLastMode) {
     return false;
   }
-  // Same write-side coverage rule as the span fills: non-SrcOver modes with
-  // any partial mask byte blend through the scalar BlendGlyphMaskRect.
-  if (mode != BlendMode::kSrcOver) {
-    for (int32_t row = 0; row < height; row++) {
-      const uint8_t* mask_row = mask + static_cast<size_t>(row) * mask_stride;
-      for (int32_t col = 0; col < width; col++) {
-        if (mask_row[col] != 255) {
-          return false;
-        }
-      }
-    }
+  if (mode == BlendMode::kDst) {
+    return true;
   }
   // Clip the rect to the destination surface; the mask pointer follows the
   // clip so the caller can pass an unclipped rect with a full mask.
@@ -1584,10 +1922,42 @@ bool BlendMaskRect(BlendMode mode, uint32_t src_pm, uint8_t global_alpha,
   mask +=
       static_cast<size_t>(y0 - y) * mask_stride + static_cast<size_t>(x0 - x);
   const size_t count = static_cast<size_t>(x1 - x0);
+  MaskKernelFn fused_kernel = SelectMaskKernel(mode);
+  if (fused_kernel != nullptr) {
+    for (int32_t row = y0; row < y1; row++) {
+      fused_kernel(dst_base + static_cast<size_t>(row) * row_bytes +
+                       static_cast<size_t>(x0) * 4,
+                   mask, count, src_pm, global_alpha);
+      mask += mask_stride;
+    }
+    return true;
+  }
+
+  RunKernelFn solid_kernel = SelectRunKernel(mode);
+  if (solid_kernel == nullptr) {
+    return false;
+  }
+  ApplyMaskFn apply_mask = HWY_DYNAMIC_DISPATCH(ApplyMaskRunKernel);
+  const uint32_t opacity_src =
+      global_alpha == 255
+          ? src_pm
+          : PMColorMul(src_pm, ColorSetARGB(global_alpha, global_alpha,
+                                            global_alpha, global_alpha));
+  const bool needs_dst_copy = mode != BlendMode::kClear;
+  alignas(64) uint32_t blended[kStagedChunk];
   for (int32_t row = y0; row < y1; row++) {
-    kernel(dst_base + static_cast<size_t>(row) * row_bytes +
-               static_cast<size_t>(x0) * 4,
-           mask, count, src_pm, global_alpha);
+    uint8_t* dst_row = dst_base + static_cast<size_t>(row) * row_bytes +
+                       static_cast<size_t>(x0) * 4;
+    for (size_t off = 0; off < count; off += kStagedChunk) {
+      const size_t n = std::min<size_t>(kStagedChunk, count - off);
+      uint8_t* dst_chunk = dst_row + off * 4;
+      if (needs_dst_copy) {
+        memcpy(blended, dst_chunk, n * 4);
+      }
+      solid_kernel(reinterpret_cast<uint8_t*>(blended), n, opacity_src);
+      apply_mask(dst_chunk, reinterpret_cast<const uint8_t*>(blended),
+                 mask + off, n);
+    }
     mask += mask_stride;
   }
   return true;

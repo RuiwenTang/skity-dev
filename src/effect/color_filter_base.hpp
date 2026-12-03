@@ -70,6 +70,10 @@ class BlendColorFilter : public ColorFilterBase {
 
   BlendMode GetBlendMode() const { return mode_; }
 
+#ifdef SKITY_CPU
+  PMColor GetPMColor() const { return pm_color_; }
+#endif
+
   ColorFilterType GetType() const override { return ColorFilterType::kBlend; }
 
   bool IsAlphaUnchanged() const override {

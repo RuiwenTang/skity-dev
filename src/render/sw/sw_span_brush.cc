@@ -13,6 +13,7 @@
 #include <skity/effect/color_filter.hpp>
 #include <skity/graphic/bitmap.hpp>
 
+#include "src/effect/color_filter_base.hpp"
 #include "src/geometry/geometry.hpp"
 #include "src/graphic/color_priv.hpp"
 #include "src/tracing.hpp"
@@ -731,11 +732,38 @@ class AcceleratedGradientColorBrush : public GradientColorBrush {
     params_.seg_end = seg_end_.data();
     params_.colors = &info_.colors.front().e[0];
     // Fetch the baked stop chain from the per-thread LUT cache (keyed on
-    // the stop table only - animated transforms reuse one entry). The
-    // pointer is valid for this draw, which is exactly its lifetime here.
-    params_.lut = sw_accel::AcquireGradientLUT(params_);
-    if (params_.lut == nullptr) {
+    // the stop table only - animated transforms reuse one entry). When a
+    // ColorFilter is attached, fold global_alpha and the filter into a
+    // draw-local 512-entry LUT (preserving BrushH's opacity -> filter order
+    // without polluting the shared cache). Out-of-domain pixels (kDecal /
+    // conical invalid) bypass the LUT and emit transparent 0, so a filter that
+    // maps 0 to a non-zero color stays on the scalar fallback there.
+    ColorFilter* cf = GetColorFilter();
+    if (cf != nullptr && (info_.tile_mode == TileMode::kDecal ||
+                          type_ == Shader::GradientType::kConical)) {
+      if (cf->FilterColor(0) != 0) {
+        return false;
+      }
+    }
+    const uint32_t* base_lut = sw_accel::AcquireGradientLUT(params_);
+    if (base_lut == nullptr) {
       return false;
+    }
+    if (cf != nullptr) {
+      const uint8_t ga = params_.global_alpha;
+      const PMColor opacity = ColorSetARGB(ga, ga, ga, ga);
+      for (int32_t i = 0; i < 512; i++) {
+        PMColor c = PMColorSwapRB(base_lut[i]);
+        if (ga != 255) {
+          c = PMColorMul(c, opacity);
+        }
+        c = cf->FilterColor(c);
+        filtered_lut_[i] = PMColorSwapRB(c);
+      }
+      params_.lut = filtered_lut_.data();
+      params_.global_alpha = 255;
+    } else {
+      params_.lut = base_lut;
     }
     params_.lut_entries = 512;
     return true;
@@ -746,6 +774,7 @@ class AcceleratedGradientColorBrush : public GradientColorBrush {
   sw_accel::GradientParams params_ = {};
   std::vector<float> seg_start_;
   std::vector<float> seg_end_;
+  std::array<uint32_t, 512> filtered_lut_{};
   std::unique_ptr<SWSpanBrush> fallback_;
   bool params_built_ = false;
   bool use_accel_ = false;
@@ -757,7 +786,7 @@ std::unique_ptr<GradientColorBrush> GradientColorBrush::MakeGradientColorBrush(
     BlendMode blend, Shader::GradientInfo info, Shader::GradientType type,
     const Matrix& device_to_local, float global_alpha) {
 #ifdef SKITY_SW_ACCEL
-  if (color_filter == nullptr && sw_accel::SupportsGradientMode(blend) &&
+  if (sw_accel::SupportsGradientMode(blend) &&
       (type == Shader::GradientType::kLinear ||
        type == Shader::GradientType::kRadial ||
        type == Shader::GradientType::kSweep ||
@@ -793,6 +822,21 @@ std::unique_ptr<GradientColorBrush> GradientColorBrush::MakeGradientColorBrush(
   }
 }
 
+#ifdef SKITY_SW_ACCEL
+namespace {
+
+void ApplyColorFilterRowCallback(uint32_t* pixels_mem, size_t count,
+                                 const void* ctx) {
+  const auto* filter = static_cast<const ColorFilter*>(ctx);
+  for (size_t i = 0; i < count; i++) {
+    pixels_mem[i] =
+        PMColorSwapRB(filter->FilterColor(PMColorSwapRB(pixels_mem[i])));
+  }
+}
+
+}  // namespace
+#endif
+
 PixmapBrush::PixmapBrush(std::vector<Span> const& spans, Bitmap* bitmap,
                          ColorFilter* color_filter, BlendMode blend,
                          float global_alpha, std::shared_ptr<Pixmap> pixmap,
@@ -809,10 +853,10 @@ PixmapBrush::PixmapBrush(std::vector<Span> const& spans, Bitmap* bitmap,
                       target_space) {
 #ifdef SKITY_SW_ACCEL
   // Accelerated configurations: kRGBA textures without a color transform,
-  // nearest/linear filtering, kSrc/kSrcOver, a finite transform and a
-  // texture whose byte offsets fit the kernel's u32 math. Cubic sampling,
-  // color filters, other blend modes, exotic texture formats and
-  // degenerate textures keep the scalar sampler path.
+  // nearest/linear filtering, every blend mode, optional color filter, a
+  // finite transform and a texture whose byte offsets fit the kernel's u32
+  // math. Cubic sampling, exotic texture formats and degenerate textures keep
+  // the scalar sampler path.
   const bool offsets_fit =
       texture_->RowBytes() >= static_cast<size_t>(texture_->Width()) * 4 &&
       texture_->RowBytes() * texture_->Height() <= 0xffffffffull;
@@ -828,9 +872,9 @@ PixmapBrush::PixmapBrush(std::vector<Span> const& spans, Bitmap* bitmap,
   // store raw memory words in the kRGBA layout, so a BGRA (or unpremul)
   // target would come back channel-swapped - those draws keep the scalar
   // path (same gate as the gradient brush).
-  accel_ok_ = color_filter == nullptr && sw_accel::SupportsImageMode(blend) &&
-              texture_->Width() >= 1 && texture_->Height() >= 1 &&
-              offsets_fit && finite && !sampling.UseCubic() &&
+  accel_ok_ = sw_accel::SupportsImageMode(blend) && texture_->Width() >= 1 &&
+              texture_->Height() >= 1 && offsets_fit && finite &&
+              !sampling.UseCubic() &&
               texture_->GetColorType() == ColorType::kRGBA &&
               bitmap->GetColorType() == ColorType::kRGBA &&
               bitmap->GetAlphaType() == AlphaType::kPremul_AlphaType &&
@@ -856,6 +900,20 @@ PixmapBrush::PixmapBrush(std::vector<Span> const& spans, Bitmap* bitmap,
     accel_params_.src_premul =
         texture_->GetAlphaType() != AlphaType::kUnpremul_AlphaType;
     accel_params_.global_alpha = static_cast<uint8_t>(255 * global_alpha);
+    accel_params_.color_filter = {};
+    if (color_filter != nullptr) {
+      auto* base = As_CFB(color_filter);
+      if (base->GetType() == ColorFilterType::kBlend) {
+        auto* blend_cf = static_cast<BlendColorFilter*>(base);
+        accel_params_.color_filter.kind = sw_accel::ColorFilterKind::kBlend;
+        accel_params_.color_filter.blend_color_pm = blend_cf->GetPMColor();
+        accel_params_.color_filter.blend_mode = blend_cf->GetBlendMode();
+      } else {
+        accel_params_.color_filter.kind = sw_accel::ColorFilterKind::kCallback;
+        accel_params_.color_filter.callback = &ApplyColorFilterRowCallback;
+        accel_params_.color_filter.callback_ctx = color_filter;
+      }
+    }
   }
 #endif
 }

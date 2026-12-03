@@ -1470,6 +1470,143 @@ static void VariableWeightedSumT(uint8_t* HWY_RESTRICT dst,
   }
 }
 
+// kSrcOver: r = s + (1 - sa) * d (for 1:1 blits and color-filter staged rows).
+void VariableRunSrcOverKernel(uint8_t* HWY_RESTRICT dst,
+                              const uint8_t* HWY_RESTRICT src, size_t count) {
+  VariableCoeffRunT<BlendMode::kSrcOver, ScaleKind::kOne, ScaleKind::kInvSrcA>(
+      dst, src, count);
+}
+
+// kSrcOver with write-side partial coverage: blend per-pixel src over dst,
+// then interpolate toward dst by cover via JointLerp.
+void VariableRunSrcOverCoverKernel(uint8_t* HWY_RESTRICT dst,
+                                   const uint8_t* HWY_RESTRICT src,
+                                   size_t count, uint32_t cover) {
+  const hn::ScalableTag<uint8_t> d8;
+  const hn::Half<decltype(d8)> d8h;
+  const hn::Rebind<uint16_t, decltype(d8h)> d16;
+  const size_t vl = hn::Lanes(d8);
+  const auto k255 = hn::Set(d16, uint16_t{255});
+  const auto cover16 = hn::Set(d16, static_cast<uint16_t>(cover));
+
+  uint32_t* dst32 = reinterpret_cast<uint32_t*>(dst);
+  const uint32_t* src32 = reinterpret_cast<const uint32_t*>(src);
+  size_t px = 0;
+  for (; px + vl / 4 <= count; px += vl / 4) {
+    const auto s8 = hn::LoadU(d8, src + px * 4);
+    const auto d8v = hn::LoadU(d8, dst + px * 4);
+    const auto s_lo = hn::PromoteTo(d16, hn::LowerHalf(d8h, s8));
+    const auto s_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, s8));
+    const auto d_lo = hn::PromoteTo(d16, hn::LowerHalf(d8h, d8v));
+    const auto d_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, d8v));
+    const auto sa8 = BroadcastLaneByte(d8, s8, 3);
+    const auto inv_sa_lo =
+        hn::Sub(k255, hn::PromoteTo(d16, hn::LowerHalf(d8h, sa8)));
+    const auto inv_sa_hi =
+        hn::Sub(k255, hn::PromoteTo(d16, hn::UpperHalf(d8h, sa8)));
+    const auto b_lo = hn::Add(s_lo, RoundMul(d_lo, inv_sa_lo));
+    const auto b_hi = hn::Add(s_hi, RoundMul(d_hi, inv_sa_hi));
+    const auto r_lo = JointLerp(b_lo, d_lo, cover16);
+    const auto r_hi = JointLerp(b_hi, d_hi, cover16);
+    hn::StoreU(
+        hn::Combine(d8, hn::TruncateTo(d8h, r_hi), hn::TruncateTo(d8h, r_lo)),
+        d8, dst + px * 4);
+  }
+  for (; px < count; px++) {
+    const uint32_t d_pm = PMColorSwapRB(dst32[px]);
+    dst32[px] = PMColorSwapRB(ApplyCoverage(
+        PorterDuffBlend(PMColorSwapRB(src32[px]), d_pm, BlendMode::kSrcOver),
+        d_pm, static_cast<uint8_t>(cover)));
+  }
+}
+
+// Write-side constant-coverage interpolation: dst[i] = lerp(dst[i], blended[i],
+// cover) with JointLerp, bit-exact with ApplyCoverage. Lets every non-SrcOver
+// mode serve partial-coverage spans without a per-mode cover kernel family.
+void ApplyCoverRunKernel(uint8_t* HWY_RESTRICT dst,
+                         const uint8_t* HWY_RESTRICT blended, size_t count,
+                         uint32_t cover) {
+  const hn::ScalableTag<uint8_t> d8;
+  const hn::Half<decltype(d8)> d8h;
+  const hn::Rebind<uint16_t, decltype(d8h)> d16;
+  const size_t vl = hn::Lanes(d8);
+  const auto cover16 = hn::Set(d16, static_cast<uint16_t>(cover));
+
+  uint32_t* dst32 = reinterpret_cast<uint32_t*>(dst);
+  const uint32_t* blended32 = reinterpret_cast<const uint32_t*>(blended);
+  size_t px = 0;
+  for (; px + vl / 4 <= count; px += vl / 4) {
+    const auto b8 = hn::LoadU(d8, blended + px * 4);
+    const auto d8v = hn::LoadU(d8, dst + px * 4);
+    const auto b_lo = hn::PromoteTo(d16, hn::LowerHalf(d8h, b8));
+    const auto b_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, b8));
+    const auto d_lo = hn::PromoteTo(d16, hn::LowerHalf(d8h, d8v));
+    const auto d_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, d8v));
+    const auto r_lo = JointLerp(b_lo, d_lo, cover16);
+    const auto r_hi = JointLerp(b_hi, d_hi, cover16);
+    hn::StoreU(
+        hn::Combine(d8, hn::TruncateTo(d8h, r_hi), hn::TruncateTo(d8h, r_lo)),
+        d8, dst + px * 4);
+  }
+  for (; px < count; px++) {
+    dst32[px] = PMColorSwapRB(ApplyCoverage(PMColorSwapRB(blended32[px]),
+                                            PMColorSwapRB(dst32[px]),
+                                            static_cast<uint8_t>(cover)));
+  }
+}
+
+// Contiguous row preparation for 1:1 image blits when the texture is unpremul
+// or the paint carries alpha < 255: premultiplies RGB against alpha (when
+// !src_premul) and folds global_alpha with MulDiv255Round, bit-exact with
+// PixmapBrush::CalculateColor + BrushH.
+void PrepareBlitRowKernel(uint8_t* HWY_RESTRICT dst,
+                          const uint8_t* HWY_RESTRICT src, size_t count,
+                          bool src_premul, uint32_t global_alpha) {
+  const hn::ScalableTag<uint8_t> d8;
+  const hn::Half<decltype(d8)> d8h;
+  const hn::Rebind<uint16_t, decltype(d8h)> d16;
+  const size_t vl = hn::Lanes(d8);
+  const auto alpha_lanes =
+      hn::Eq(hn::And(hn::Iota(d16, 0), hn::Set(d16, uint16_t{3})),
+             hn::Set(d16, uint16_t{3}));
+  const auto ga16 = hn::Set(d16, static_cast<uint16_t>(global_alpha));
+
+  uint32_t* dst32 = reinterpret_cast<uint32_t*>(dst);
+  const uint32_t* src32 = reinterpret_cast<const uint32_t*>(src);
+  size_t px = 0;
+  for (; px + vl / 4 <= count; px += vl / 4) {
+    const auto s8 = hn::LoadU(d8, src + px * 4);
+    auto s_lo = hn::PromoteTo(d16, hn::LowerHalf(d8h, s8));
+    auto s_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, s8));
+    if (!src_premul) {
+      const auto a8 = BroadcastLaneByte(d8, s8, 3);
+      const auto a_lo = hn::PromoteTo(d16, hn::LowerHalf(d8h, a8));
+      const auto a_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, a8));
+      s_lo = hn::IfThenElse(alpha_lanes, s_lo, RoundMul(s_lo, a_lo));
+      s_hi = hn::IfThenElse(alpha_lanes, s_hi, RoundMul(s_hi, a_hi));
+    }
+    if (global_alpha != 255) {
+      s_lo = RoundMul(s_lo, ga16);
+      s_hi = RoundMul(s_hi, ga16);
+    }
+    hn::StoreU(
+        hn::Combine(d8, hn::TruncateTo(d8h, s_hi), hn::TruncateTo(d8h, s_lo)),
+        d8, dst + px * 4);
+  }
+  const uint32_t opacity =
+      ColorSetARGB(global_alpha, global_alpha, global_alpha, global_alpha);
+  for (; px < count; px++) {
+    uint32_t pm = PMColorSwapRB(src32[px]);
+    if (!src_premul) {
+      pm = ColorToPMColor(pm);
+    }
+    if (global_alpha != 255) {
+      pm = PMColorMul(pm, opacity);
+    }
+    dst32[px] = PMColorSwapRB(pm);
+  }
+}
+
 // kDstOver: r = d + (1 - da) * s
 void VariableRunDstOverKernel(uint8_t* HWY_RESTRICT dst,
                               const uint8_t* HWY_RESTRICT src, size_t count) {
@@ -1957,11 +2094,15 @@ static inline size_t MaskBlendChunks(D8 d8, uint32_t opacity_src,
     const auto mask_lo = hn::PromoteTo(d16, hn::LowerHalf(d8h, mask8));
     const auto mask_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, mask8));
     if constexpr (!kBlendSrcOver) {
-      // kSrc: the write-side gate keeps partial masks on the scalar path,
-      // so every lane blends at full coverage - the raw folded color.
-      const auto s8 = hn::Combine(d8, hn::TruncateTo(d8h, color_hi),
-                                  hn::TruncateTo(d8h, color_lo));
-      hn::StoreU(s8, d8, dst_row + px * 4);
+      // kSrc: B = opacity_src, then lerp toward d by the mask byte.
+      const auto d8v = hn::LoadU(d8, dst_row + px * 4);
+      const auto d_lo = hn::PromoteTo(d16, hn::LowerHalf(d8h, d8v));
+      const auto d_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, d8v));
+      const auto r_lo = JointLerp(color_lo, d_lo, mask_lo);
+      const auto r_hi = JointLerp(color_hi, d_hi, mask_hi);
+      const auto r8 =
+          hn::Combine(d8, hn::TruncateTo(d8h, r_hi), hn::TruncateTo(d8h, r_lo));
+      hn::StoreU(r8, d8, dst_row + px * 4);
     } else {
       // B = s + RoundMul(d, 255 - sa), then lerp toward d by the mask byte.
       const auto d8v = hn::LoadU(d8, dst_row + px * 4);
@@ -1994,8 +2135,8 @@ static void MaskRunKernelT(uint8_t* HWY_RESTRICT dst_row,
   // Each pass only runs when at least one of its chunks is left, so a shorter
   // row never pays for a pass that would blend nothing.
   if (count >= hn::Lanes(d8) / 4) {
-    px = MaskBlendChunks<kBlendSrcOver>(d8, opacity_src, dst_row, mask_row,
-                                        px, count);
+    px = MaskBlendChunks<kBlendSrcOver>(d8, opacity_src, dst_row, mask_row, px,
+                                        count);
   }
   // A glyph row is usually narrower than one native vector (8-15 pixels at
   // 512 bits), which would otherwise go through the scalar tail pixel by
@@ -2021,13 +2162,82 @@ static void MaskRunKernelT(uint8_t* HWY_RESTRICT dst_row,
   for (; px < count; px++) {
     const uint32_t m = mask_row[px];
     if constexpr (!kBlendSrcOver) {
-      dst32[px] = PMColorSwapRB(opacity_src);
+      dst32[px] = PMColorSwapRB(ApplyCoverage(
+          opacity_src, PMColorSwapRB(dst32[px]), static_cast<uint8_t>(m)));
     } else {
       dst32[px] = PMColorSwapRB(
           ApplyCoverage(PorterDuffBlend(opacity_src, PMColorSwapRB(dst32[px]),
                                         BlendMode::kSrcOver),
                         PMColorSwapRB(dst32[px]), static_cast<uint8_t>(m)));
     }
+  }
+}
+
+// Per-pixel A8 mask interpolation between a pre-blended row and dst:
+// dst[i] = JointLerp(blended[i], dst[i], mask_row[i]). Mirrors MaskBlendChunks
+// with the same narrowing passes for wide x86 vectors so every non-Src/SrcOver
+// glyph blend stays vectorized on short glyph rows too.
+template <class D8>
+static inline size_t ApplyMaskChunks(D8 d8, uint8_t* HWY_RESTRICT dst_row,
+                                     const uint8_t* HWY_RESTRICT blended_row,
+                                     const uint8_t* HWY_RESTRICT mask_row,
+                                     size_t px, size_t count) {
+  const hn::Half<D8> d8h;
+  const hn::Rebind<uint16_t, hn::Half<D8>> d16;
+  const hn::CappedTag<uint8_t, 4> d4;
+  const size_t group = hn::Lanes(d8) / 4;
+  const auto mask_idx =
+      hn::And(hn::ShiftRight<2>(hn::Iota(d8, 0)), hn::Set(d8, uint8_t{3}));
+
+  for (; px + group <= count; px += group) {
+    alignas(HWY_MAX_BYTES) uint8_t mask_buf[HWY_MAX_BYTES];
+    for (size_t lane = 0; lane * 4 < group; lane++) {
+      hn::StoreU(hn::LoadU(d4, mask_row + px + lane * 4), d4,
+                 mask_buf + lane * 16);
+    }
+    const auto mask8 = hn::TableLookupBytes(hn::LoadU(d8, mask_buf), mask_idx);
+    const auto mask_lo = hn::PromoteTo(d16, hn::LowerHalf(d8h, mask8));
+    const auto mask_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, mask8));
+    const auto b8 = hn::LoadU(d8, blended_row + px * 4);
+    const auto d8v = hn::LoadU(d8, dst_row + px * 4);
+    const auto b_lo = hn::PromoteTo(d16, hn::LowerHalf(d8h, b8));
+    const auto b_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, b8));
+    const auto d_lo = hn::PromoteTo(d16, hn::LowerHalf(d8h, d8v));
+    const auto d_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, d8v));
+    const auto r_lo = JointLerp(b_lo, d_lo, mask_lo);
+    const auto r_hi = JointLerp(b_hi, d_hi, mask_hi);
+    const auto r8 =
+        hn::Combine(d8, hn::TruncateTo(d8h, r_hi), hn::TruncateTo(d8h, r_lo));
+    hn::StoreU(r8, d8, dst_row + px * 4);
+  }
+  return px;
+}
+
+void ApplyMaskRunKernel(uint8_t* HWY_RESTRICT dst_row,
+                        const uint8_t* HWY_RESTRICT blended_row,
+                        const uint8_t* HWY_RESTRICT mask_row, size_t count) {
+  const hn::ScalableTag<uint8_t> d8;
+  size_t px = 0;
+  if (count >= hn::Lanes(d8) / 4) {
+    px = ApplyMaskChunks(d8, dst_row, blended_row, mask_row, px, count);
+  }
+  if constexpr (HWY_MAX_BYTES >= 32) {
+    const hn::Half<decltype(d8)> d8h;
+    if (count - px >= hn::Lanes(d8h) / 4) {
+      px = ApplyMaskChunks(d8h, dst_row, blended_row, mask_row, px, count);
+    }
+  }
+  if constexpr (HWY_MAX_BYTES >= 64) {
+    const hn::Half<hn::Half<decltype(d8)>> d8q;
+    if (count - px >= hn::Lanes(d8q) / 4) {
+      px = ApplyMaskChunks(d8q, dst_row, blended_row, mask_row, px, count);
+    }
+  }
+  uint32_t* dst32 = reinterpret_cast<uint32_t*>(dst_row);
+  const uint32_t* blended32 = reinterpret_cast<const uint32_t*>(blended_row);
+  for (; px < count; px++) {
+    dst32[px] = PMColorSwapRB(ApplyCoverage(
+        PMColorSwapRB(blended32[px]), PMColorSwapRB(dst32[px]), mask_row[px]));
   }
 }
 

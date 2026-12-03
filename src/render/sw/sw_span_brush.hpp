@@ -75,6 +75,8 @@ class SWSpanBrush {
 
   BlendMode GetBlendMode() const { return blend_; }
 
+  ColorFilter* GetColorFilter() const { return color_filter_; }
+
   SWRenderTarget& GetRenderTarget() { return render_target_; }
 
   virtual void OnPreBrush() {}

@@ -266,6 +266,90 @@ static void BM_SWDrawBigImage(benchmark::State& state) {
 }
 BENCHMARK(BM_SWDrawBigImage)->Unit(benchmark::kMicrosecond);
 
+#ifdef SKITY_SW_ACCEL
+static void BM_SWDrawBigImageLegacy(benchmark::State& state) {
+  AccelToggle toggle(false);
+  BM_SWDrawBigImage(state);
+}
+BENCHMARK(BM_SWDrawBigImageLegacy)->Unit(benchmark::kMicrosecond);
+
+static void BM_SWDrawImageMultiply(benchmark::State& state) {
+  skity::Bitmap bitmap1(512, 512, skity::AlphaType::kPremul_AlphaType);
+  auto canvas1 = skity::Canvas::MakeSoftwareCanvas(&bitmap1);
+  skity::Paint bg;
+  bg.SetColor(skity::Color_WHITE);
+  canvas1->DrawPaint(bg);
+  skity::example::basic::draw_canvas(canvas1.get());
+
+  skity::Bitmap bitmap2(512, 512, skity::AlphaType::kPremul_AlphaType);
+  auto canvas2 = skity::Canvas::MakeSoftwareCanvas(&bitmap2);
+  auto image = skity::Image::MakeImage(bitmap1.GetPixmap());
+  skity::Paint paint;
+  paint.SetBlendMode(skity::BlendMode::kMultiply);
+  skity::SamplingOptions options{skity::FilterMode::kLinear,
+                                 skity::MipmapMode::kNone};
+  for (auto _ : state) {
+    canvas2->DrawImage(image, skity::Rect::MakeWH(512.f, 512.f), options,
+                       &paint);
+  }
+}
+BENCHMARK(BM_SWDrawImageMultiply)->Unit(benchmark::kMicrosecond);
+
+static void BM_SWDrawImageMultiplyLegacy(benchmark::State& state) {
+  AccelToggle toggle(false);
+  BM_SWDrawImageMultiply(state);
+}
+BENCHMARK(BM_SWDrawImageMultiplyLegacy)->Unit(benchmark::kMicrosecond);
+
+static void BM_SWDrawImageColorFilterBlend(benchmark::State& state) {
+  skity::Bitmap bitmap1(512, 512, skity::AlphaType::kPremul_AlphaType);
+  auto canvas1 = skity::Canvas::MakeSoftwareCanvas(&bitmap1);
+  skity::Paint bg;
+  bg.SetColor(skity::Color_WHITE);
+  canvas1->DrawPaint(bg);
+  skity::example::basic::draw_canvas(canvas1.get());
+
+  skity::Bitmap bitmap2(512, 512, skity::AlphaType::kPremul_AlphaType);
+  auto canvas2 = skity::Canvas::MakeSoftwareCanvas(&bitmap2);
+  auto image = skity::Image::MakeImage(bitmap1.GetPixmap());
+  skity::Paint paint;
+  paint.SetColorFilter(skity::ColorFilters::Blend(
+      skity::ColorSetARGB(180, 60, 140, 220), skity::BlendMode::kSrcATop));
+  for (auto _ : state) {
+    canvas2->DrawImage(image, skity::Rect::MakeWH(512.f, 512.f), &paint);
+  }
+}
+BENCHMARK(BM_SWDrawImageColorFilterBlend)->Unit(benchmark::kMicrosecond);
+
+static void BM_SWDrawImageColorFilterBlendLegacy(benchmark::State& state) {
+  AccelToggle toggle(false);
+  BM_SWDrawImageColorFilterBlend(state);
+}
+BENCHMARK(BM_SWDrawImageColorFilterBlendLegacy)->Unit(benchmark::kMicrosecond);
+
+static void BM_SWDrawGradientColorFilter(benchmark::State& state) {
+  skity::Bitmap bitmap(400, 300, skity::AlphaType::kPremul_AlphaType);
+  auto canvas = skity::Canvas::MakeSoftwareCanvas(&bitmap);
+  skity::Point pts[2] = {{0.f, 0.f, 0.f, 1.f}, {400.f, 300.f, 0.f, 1.f}};
+  skity::Color4f cols[2] = {{1.f, 0.2f, 0.1f, 1.f}, {0.1f, 0.3f, 0.9f, 0.7f}};
+  skity::Paint paint;
+  paint.SetShader(skity::Shader::MakeLinear(pts, cols, nullptr, 2,
+                                            skity::TileMode::kClamp));
+  paint.SetColorFilter(skity::ColorFilters::Blend(
+      skity::ColorSetARGB(180, 60, 140, 220), skity::BlendMode::kSrcATop));
+  for (auto _ : state) {
+    canvas->DrawRect(skity::Rect::MakeWH(400.f, 300.f), paint);
+  }
+}
+BENCHMARK(BM_SWDrawGradientColorFilter)->Unit(benchmark::kMicrosecond);
+
+static void BM_SWDrawGradientColorFilterLegacy(benchmark::State& state) {
+  AccelToggle toggle(false);
+  BM_SWDrawGradientColorFilter(state);
+}
+BENCHMARK(BM_SWDrawGradientColorFilterLegacy)->Unit(benchmark::kMicrosecond);
+#endif
+
 static void BM_SWDrawBigImageLinear(benchmark::State& state) {
   skity::Bitmap bitmap1(1000, 800, skity::AlphaType::kPremul_AlphaType);
   auto canvas1 = skity::Canvas::MakeSoftwareCanvas(&bitmap1);

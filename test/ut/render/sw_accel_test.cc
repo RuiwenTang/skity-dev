@@ -10,9 +10,12 @@
 
 #include <cmath>
 #include <limits>
+#include <skity/effect/color_filter.hpp>
 #include <skity/effect/shader.hpp>
 #include <skity/graphic/bitmap.hpp>
+#include <skity/graphic/color_space.hpp>
 #include <skity/graphic/paint.hpp>
+#include <skity/recorder/picture_recorder.hpp>
 #include <skity/render/canvas.hpp>
 #include <skity/text/font.hpp>
 #include <skity/text/text_blob.hpp>
@@ -1773,6 +1776,457 @@ TEST(SWAccel, TextCanvasAccelMatchesLegacy) {
     }
   }
   (void)differing;
+}
+
+// ---------------------------------------------------------------------------
+// #1: Non-SrcOver write-side partial coverage (Solid / Gradient / Mask)
+// ---------------------------------------------------------------------------
+
+TEST(SWAccel, SolidPartialCoverageAllModesMatchScalar) {
+  constexpr int32_t kW = 600;  // exceeds kStagedChunk (512)
+  constexpr int32_t kH = 4;
+  uint32_t state = 0x13579bdfu;
+  const uint32_t srcs[] = {0x00000000u, 0x80305070u, 0xff204060u, 0xffffffffu};
+  // Mix short AA edge spans (len 1..3), medium spans, and multi-chunk spans
+  // across every coverage boundary.
+  const std::vector<Span> spans = {
+      {0, 0, 1, 128}, {2, 0, 2, 1},     {5, 0, 3, 254},  {10, 0, 580, 128},
+      {0, 1, 600, 0}, {0, 2, 600, 255}, {12, 3, 45, 64}, {70, 3, 520, 200},
+  };
+
+  for (int m = 0; m <= static_cast<int>(BlendMode::kLastMode); m++) {
+    const auto mode = static_cast<BlendMode>(m);
+    const int32_t tol = mode == BlendMode::kSoftLight ? 1 : 0;
+    for (uint32_t src_pm : srcs) {
+      std::vector<uint32_t> expect(kW * kH);
+      for (auto& px : expect) {
+        px = RandomColor(state);
+      }
+      std::vector<uint32_t> actual = expect;
+
+      for (const Span& sp : spans) {
+        if (sp.cover == 0) {
+          continue;
+        }
+        for (int32_t i = 0; i < sp.len; i++) {
+          const size_t idx = static_cast<size_t>(sp.y) * kW + sp.x + i;
+          expect[idx] = ReferenceBlend(mode, src_pm, expect[idx],
+                                       static_cast<uint8_t>(sp.cover));
+        }
+      }
+
+      ASSERT_TRUE(FillSolidSpans(mode, src_pm,
+                                 reinterpret_cast<uint8_t*>(actual.data()),
+                                 kW * 4, kW, kH, spans.data(), spans.size()))
+          << "mode " << m;
+      for (size_t i = 0; i < expect.size(); i++) {
+        if (tol == 0) {
+          ASSERT_EQ(expect[i], actual[i])
+              << "mode " << m << " src " << std::hex << src_pm << " pixel "
+              << std::dec << i;
+        } else {
+          for (int shift = 0; shift < 32; shift += 8) {
+            const int32_t d =
+                static_cast<int32_t>((actual[i] >> shift) & 0xff) -
+                static_cast<int32_t>((expect[i] >> shift) & 0xff);
+            ASSERT_LE(std::abs(d), tol) << "mode " << m << " pixel " << i;
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST(SWAccel, MaskRectAllModesMatchScalar) {
+  constexpr int32_t kMaskW = 37;
+  constexpr int32_t kMaskH = 7;
+  std::vector<uint8_t> mask(kMaskW * kMaskH);
+  uint32_t state = 0x2468ace0u;
+  for (auto& v : mask) {
+    static const uint8_t kEdges[] = {0, 1, 64, 128, 200, 254, 255};
+    v = kEdges[NextRandom(state) % 7];
+  }
+
+  for (int m = 0; m <= static_cast<int>(BlendMode::kLastMode); m++) {
+    const auto mode = static_cast<BlendMode>(m);
+    const int32_t tol = mode == BlendMode::kSoftLight ? 1 : 0;
+    for (uint8_t global_alpha : {255, 128}) {
+      std::vector<uint32_t> expect(kMaskW * kMaskH);
+      for (auto& px : expect) {
+        px = RandomColor(state);
+      }
+      std::vector<uint32_t> actual = expect;
+      skity::BlendGlyphMaskRect(mask.data(), kMaskW, 0, 0, kMaskW, kMaskH,
+                                reinterpret_cast<uint8_t*>(expect.data()),
+                                kMaskW * 4, kMaskW, kMaskH, 0xc0204060u,
+                                global_alpha, mode);
+      ASSERT_TRUE(skity::sw_accel::BlendMaskRect(
+          mode, 0xc0204060u, global_alpha,
+          reinterpret_cast<uint8_t*>(actual.data()), kMaskW * 4, kMaskW, kMaskH,
+          0, 0, mask.data(), kMaskW, kMaskW, kMaskH))
+          << "mode " << m;
+      for (size_t i = 0; i < expect.size(); i++) {
+        if (tol == 0) {
+          ASSERT_EQ(expect[i], actual[i])
+              << "mode " << m << " alpha " << static_cast<int>(global_alpha)
+              << " pixel " << i;
+        } else {
+          for (int shift = 0; shift < 32; shift += 8) {
+            const int32_t d =
+                static_cast<int32_t>((actual[i] >> shift) & 0xff) -
+                static_cast<int32_t>((expect[i] >> shift) & 0xff);
+            ASSERT_LE(std::abs(d), tol) << "mode " << m << " pixel " << i;
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST(SWAccel, GradientPartialCoverageAllModesMatchScalar) {
+  constexpr int32_t kW = 64;
+  constexpr int32_t kH = 8;
+  uint32_t state = 0x55aa55aau;
+  const float colors[12] = {0.9f, 0.2f, 0.1f, 0.8f, 0.1f, 0.8f,
+                            0.3f, 1.0f, 0.2f, 0.3f, 0.9f, 0.6f};
+  const float seg_s[2] = {0.f, 0.5f};
+  const float seg_e[2] = {0.5f, 1.f};
+  skity::sw_accel::GradientParams p{};
+  p.type = 0;
+  p.m00 = 1.f / kW;
+  p.m11 = 1.f / kH;
+  p.tile_mode = static_cast<int32_t>(skity::TileMode::kClamp);
+  p.global_alpha = 200;
+  p.color_count = 3;
+  p.seg_start = seg_s;
+  p.seg_end = seg_e;
+  p.colors = colors;
+  uint32_t lut[512];
+  ASSERT_TRUE(skity::sw_accel::BuildGradientLUT(p, lut));
+  p.lut = lut;
+  p.lut_entries = 512;
+
+  const std::vector<Span> spans = {
+      {0, 0, 1, 128}, {1, 0, 62, 255}, {63, 0, 1, 64},  {0, 2, 64, 128},
+      {4, 4, 50, 1},  {0, 6, 64, 0},   {2, 7, 60, 254},
+  };
+  const BlendMode modes[] = {
+      BlendMode::kClear,   BlendMode::kSrc,      BlendMode::kDst,
+      BlendMode::kSrcOver, BlendMode::kSrcIn,    BlendMode::kSrcATop,
+      BlendMode::kXor,     BlendMode::kPlus,     BlendMode::kModulate,
+      BlendMode::kOverlay, BlendMode::kMultiply, BlendMode::kHue,
+  };
+  // Reference uses the kernel's own kSrc fetch at full cover, then blends in
+  // scalar with ApplyCoverage, isolating blend+coverage math from LUT error.
+  std::vector<uint32_t> fetched(kW * kH, 0);
+  std::vector<Span> full_spans;
+  for (int32_t y = 0; y < kH; y++) {
+    full_spans.push_back({0, y, kW, 255});
+  }
+  ASSERT_TRUE(skity::sw_accel::FillGradientSpans(
+      p, BlendMode::kSrc, reinterpret_cast<uint8_t*>(fetched.data()), kW * 4,
+      kW, kH, full_spans.data(), full_spans.size()));
+
+  for (BlendMode mode : modes) {
+    const int32_t tol = mode >= BlendMode::kOverlay ? 1 : 0;
+    std::vector<uint32_t> expect(kW * kH);
+    for (auto& px : expect) {
+      px = RandomColor(state);
+    }
+    std::vector<uint32_t> actual = expect;
+    for (const Span& sp : spans) {
+      if (sp.cover == 0) {
+        continue;
+      }
+      for (int32_t i = 0; i < sp.len; i++) {
+        const size_t idx = static_cast<size_t>(sp.y) * kW + sp.x + i;
+        expect[idx] =
+            ReferenceBlend(mode, skity::PMColorSwapRB(fetched[idx]),
+                           expect[idx], static_cast<uint8_t>(sp.cover));
+      }
+    }
+    ASSERT_TRUE(skity::sw_accel::FillGradientSpans(
+        p, mode, reinterpret_cast<uint8_t*>(actual.data()), kW * 4, kW, kH,
+        spans.data(), spans.size()))
+        << "mode " << static_cast<int>(mode);
+    for (size_t i = 0; i < expect.size(); i++) {
+      for (int shift = 0; shift < 32; shift += 8) {
+        const int32_t d = static_cast<int32_t>((actual[i] >> shift) & 0xff) -
+                          static_cast<int32_t>((expect[i] >> shift) & 0xff);
+        ASSERT_LE(std::abs(d), tol)
+            << "mode " << static_cast<int>(mode) << " pixel " << i;
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// #2: Image full BlendMode + 1:1 axis-aligned blit fast path
+// ---------------------------------------------------------------------------
+
+TEST(SWAccel, ImageAllModesAndBlit1To1MatchScalar) {
+  skity::Bitmap premul_npot(13, 11, skity::AlphaType::kPremul_AlphaType);
+  skity::Bitmap unpremul_pot(16, 8, skity::AlphaType::kUnpremul_AlphaType);
+  uint32_t state = 0xfeedfaceu;
+  for (uint32_t y = 0; y < 11; y++) {
+    for (uint32_t x = 0; x < 13; x++) {
+      const uint32_t h = NextRandom(state);
+      const uint32_t a = ((x * 5 + y * 3) % 8) * 36;
+      premul_npot.SetPixel(
+          x, y,
+          skity::ColorSetARGB(a, h % (a + 1), (h >> 8) % (a + 1),
+                              (h >> 16) % (a + 1)));
+    }
+  }
+  for (uint32_t y = 0; y < 8; y++) {
+    for (uint32_t x = 0; x < 16; x++) {
+      const uint32_t h = NextRandom(state);
+      unpremul_pot.SetPixel(
+          x, y,
+          skity::ColorSetARGB((h >> 24) % 256, h % 256, (h >> 8) % 256,
+                              (h >> 16) % 256));
+    }
+  }
+
+  struct Case {
+    skity::Bitmap* tex;
+    skity::FilterMode filter;
+    float m[6];
+  };
+  const Case cases[] = {
+      // 1:1 nearest blit with integer offset (dx = -2, dy = -1), NPOT texture.
+      {&premul_npot,
+       skity::FilterMode::kNearest,
+       {1.f / 13.f, 0.f, -2.f / 13.f, 0.f, 1.f / 11.f, -1.f / 11.f}},
+      // 1:1 linear blit on POT texture with integer offset (dx = -3, dy = 0).
+      {&unpremul_pot,
+       skity::FilterMode::kLinear,
+       {1.f / 16.f, 0.f, -3.f / 16.f, 0.f, 1.f / 8.f, 0.f}},
+      // General scaled/rotated linear transform.
+      {&premul_npot,
+       skity::FilterMode::kLinear,
+       {0.09f, 0.02f, -0.1f, -0.015f, 0.11f, -0.05f}},
+  };
+
+  // Include both strictly in-bounds 1:1 spans and spans crossing boundaries.
+  const std::vector<Span> spans = {
+      {2, 1, 11, 255}, {3, 2, 10, 128}, {0, 0, 20, 255},
+      {1, 3, 18, 64},  {4, 5, 3, 200},  {0, 6, 20, 0},
+  };
+  const BlendMode modes[] = {
+      BlendMode::kClear,      BlendMode::kSrc,        BlendMode::kDst,
+      BlendMode::kSrcOver,    BlendMode::kDstOver,    BlendMode::kSrcIn,
+      BlendMode::kDstIn,      BlendMode::kSrcOut,     BlendMode::kDstOut,
+      BlendMode::kSrcATop,    BlendMode::kDstATop,    BlendMode::kXor,
+      BlendMode::kPlus,       BlendMode::kModulate,   BlendMode::kScreen,
+      BlendMode::kOverlay,    BlendMode::kDarken,     BlendMode::kLighten,
+      BlendMode::kColorDodge, BlendMode::kColorBurn,  BlendMode::kHardLight,
+      BlendMode::kSoftLight,  BlendMode::kDifference, BlendMode::kExclusion,
+      BlendMode::kMultiply,   BlendMode::kHue,        BlendMode::kSaturation,
+      BlendMode::kColor,      BlendMode::kLuminosity,
+  };
+
+  for (const Case& c : cases) {
+    for (uint8_t ga : {255, 128}) {
+      for (BlendMode mode : modes) {
+        ASSERT_TRUE(skity::sw_accel::SupportsImageMode(mode));
+        const auto params =
+            MakeImageParams(c.tex, c.m, skity::TileMode::kClamp,
+                            skity::TileMode::kRepeat, c.filter, ga);
+        const int32_t tol = mode == BlendMode::kSoftLight ? 2
+                            : mode >= BlendMode::kOverlay ? 1
+                                                          : 0;
+        std::vector<uint32_t> expect(kWidth * kHeight);
+        for (auto& px : expect) {
+          px = RandomColor(state);
+        }
+        std::vector<uint32_t> actual = expect;
+        for (const Span& sp : spans) {
+          if (sp.cover == 0) {
+            continue;
+          }
+          for (int32_t i = 0; i < sp.len; i++) {
+            const int32_t px = sp.x + i;
+            if (px < 0 || px >= kWidth || sp.y < 0 || sp.y >= kHeight) {
+              continue;
+            }
+            const size_t idx = static_cast<size_t>(sp.y) * kWidth + px;
+            expect[idx] = ImageBlendRef(
+                mode,
+                ImagePixelRef(c.tex, c.m, skity::TileMode::kClamp,
+                              skity::TileMode::kRepeat, c.filter, px, sp.y, ga,
+                              static_cast<uint8_t>(sp.cover)),
+                expect[idx], static_cast<uint8_t>(sp.cover));
+          }
+        }
+        ASSERT_TRUE(skity::sw_accel::FillImageSpans(
+            params, mode, reinterpret_cast<uint8_t*>(actual.data()), kWidth * 4,
+            kWidth, kHeight, spans.data(), spans.size()))
+            << "mode " << static_cast<int>(mode);
+        for (size_t i = 0; i < expect.size(); i++) {
+          for (int shift = 0; shift < 32; shift += 8) {
+            const int32_t d =
+                static_cast<int32_t>((actual[i] >> shift) & 0xff) -
+                static_cast<int32_t>((expect[i] >> shift) & 0xff);
+            ASSERT_LE(std::abs(d), tol)
+                << "mode " << static_cast<int>(mode) << " ga "
+                << static_cast<int>(ga) << " pixel " << i;
+          }
+        }
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// #3: ColorFilter acceleration (Solid / Gradient / Image, immediate + DL)
+// ---------------------------------------------------------------------------
+
+void DrawColorFilterScene(skity::Canvas* canvas) {
+  skity::Bitmap tex(16, 16, skity::AlphaType::kPremul_AlphaType);
+  for (uint32_t y = 0; y < 16; y++) {
+    for (uint32_t x = 0; x < 16; x++) {
+      const uint8_t a = (x + y) % 5 == 0 ? 128 : 255;
+      const uint8_t r = static_cast<uint8_t>((x * 16) * a / 255);
+      const uint8_t g = static_cast<uint8_t>((y * 16) * a / 255);
+      const uint8_t b = static_cast<uint8_t>(180 * a / 255);
+      tex.SetPixel(x, y, skity::ColorSetARGB(a, r, g, b));
+    }
+  }
+  auto img = skity::Image::MakeImage(tex.GetPixmap());
+
+  const float invert_matrix[20] = {
+      -1.f, 0.f, 0.f,  0.f, 1.f, 0.f, -1.f, 0.f, 0.f, 1.f,
+      0.f,  0.f, -1.f, 0.f, 1.f, 0.f, 0.f,  0.f, 1.f, 0.f,
+  };
+  auto blend_cf = skity::ColorFilters::Blend(
+      skity::ColorSetARGB(180, 40, 120, 220), BlendMode::kSrcATop);
+  auto blend_opaque_cf = skity::ColorFilters::Blend(
+      skity::ColorSetARGB(200, 220, 60, 40), BlendMode::kSrc);
+  auto matrix_cf = skity::ColorFilters::Matrix(invert_matrix);
+  auto gamma_cf = skity::ColorFilters::LinearToSRGBGamma();
+  auto compose_cf = skity::ColorFilters::Compose(matrix_cf, blend_cf);
+
+  skity::Paint bg;
+  bg.SetColor(skity::ColorSetARGB(255, 235, 240, 245));
+  canvas->DrawPaint(bg);
+
+  // 1. Solid shapes with ColorFilters (AA edges + non-SrcOver + Blend/Matrix/
+  // Gamma/Compose).
+  {
+    skity::Paint p;
+    p.SetAntiAlias(true);
+    p.SetColor(skity::ColorSetARGB(200, 240, 80, 40));
+    p.SetColorFilter(blend_cf);
+    canvas->DrawCircle(18.f, 18.f, 14.f, p);
+
+    p.SetBlendMode(BlendMode::kMultiply);
+    p.SetColorFilter(matrix_cf);
+    canvas->DrawRRect(
+        skity::RRect::MakeRectXY(skity::Rect::MakeXYWH(34.f, 4.f, 24.f, 24.f),
+                                 6.f, 6.f),
+        p);
+
+    p.SetBlendMode(BlendMode::kSrc);
+    p.SetColorFilter(compose_cf);
+    canvas->DrawCircle(74.f, 18.f, 12.f, p);
+  }
+
+  // 2. Images (1:1 nearest + 1:1 linear POT + scaled linear) with all
+  // ColorFilter kinds and BlendModes.
+  {
+    const skity::SamplingOptions nearest{skity::FilterMode::kNearest,
+                                         skity::MipmapMode::kNone};
+    const skity::SamplingOptions linear{skity::FilterMode::kLinear,
+                                        skity::MipmapMode::kNone};
+    skity::Paint p;
+    p.SetAntiAlias(true);
+    p.SetColorFilter(blend_cf);
+    canvas->DrawImageRect(img, skity::Rect::MakeWH(16.f, 16.f),
+                          skity::Rect::MakeXYWH(4.f, 36.f, 16.f, 16.f), nearest,
+                          &p);
+
+    p.SetColorFilter(matrix_cf);
+    p.SetAlphaF(0.75f);
+    p.SetBlendMode(BlendMode::kMultiply);
+    canvas->DrawImageRect(img, skity::Rect::MakeWH(16.f, 16.f),
+                          skity::Rect::MakeXYWH(24.f, 36.f, 16.f, 16.f), linear,
+                          &p);
+
+    p.SetColorFilter(gamma_cf);
+    p.SetAlphaF(1.f);
+    p.SetBlendMode(BlendMode::kSrcOver);
+    canvas->DrawImageRect(img, skity::Rect::MakeWH(16.f, 16.f),
+                          skity::Rect::MakeXYWH(44.f, 36.f, 24.f, 18.f), linear,
+                          &p);
+
+    p.SetColorFilter(compose_cf);
+    p.SetBlendMode(BlendMode::kSrc);
+    canvas->DrawImageRect(img, skity::Rect::MakeWH(16.f, 16.f),
+                          skity::Rect::MakeXYWH(72.f, 36.f, 16.f, 16.f),
+                          nearest, &p);
+  }
+
+  // 3. Gradients (Linear Clamp, Radial Decal with FilterColor(0)==0 AND
+  // FilterColor(0)!=0 fallback) with ColorFilters + paint alpha.
+  {
+    skity::Point pts[2] = {{4.f, 60.f, 0.f, 1.f}, {44.f, 88.f, 0.f, 1.f}};
+    skity::Color4f cols[2] = {{1.f, 0.2f, 0.1f, 1.f}, {0.1f, 0.3f, 0.9f, 0.5f}};
+    skity::Paint p;
+    p.SetAntiAlias(true);
+    p.SetAlphaF(0.8f);
+    p.SetColorFilter(blend_cf);
+    p.SetShader(skity::Shader::MakeLinear(pts, cols, nullptr, 2,
+                                          skity::TileMode::kClamp));
+    canvas->DrawRect(skity::Rect::MakeXYWH(4.f, 60.f, 40.f, 28.f), p);
+
+    // kDecal with FilterColor(0) != 0 must safely fall back to scalar and match
+    // legacy even outside the radial circle.
+    p.SetColorFilter(blend_opaque_cf);
+    p.SetShader(skity::Shader::MakeRadial({68.f, 74.f, 0.f, 1.f}, 10.f, cols,
+                                          nullptr, 2, skity::TileMode::kDecal));
+    canvas->DrawRect(skity::Rect::MakeXYWH(48.f, 60.f, 40.f, 28.f), p);
+  }
+}
+
+TEST(SWAccel, ColorFilterCanvasAccelMatchesLegacy) {
+  constexpr int32_t kW = 96;
+  constexpr int32_t kH = 92;
+
+  // Record once and replay in both immediate and playback-scope (deferred)
+  // modes so the capture solid+ColorFilter path is covered too.
+  skity::PictureRecorder recorder;
+  recorder.BeginRecording(skity::Rect::MakeWH(kW, kH));
+  DrawColorFilterScene(recorder.GetRecordingCanvas());
+  auto dl = recorder.FinishRecording();
+
+  skity::sw_accel::SetEnabled(false);
+  skity::Bitmap legacy(kW, kH, skity::AlphaType::kPremul_AlphaType);
+  auto legacy_canvas = skity::Canvas::MakeSoftwareCanvas(&legacy);
+  dl->Draw(legacy_canvas.get());
+  skity::sw_accel::SetEnabled(true);
+
+  skity::Bitmap accel(kW, kH, skity::AlphaType::kPremul_AlphaType);
+  auto accel_canvas = skity::Canvas::MakeSoftwareCanvas(&accel);
+  dl->Draw(accel_canvas.get());
+
+  const uint32_t* lp = reinterpret_cast<const uint32_t*>(legacy.GetPixelAddr());
+  const uint32_t* ap = reinterpret_cast<const uint32_t*>(accel.GetPixelAddr());
+  for (int32_t y = 0; y < kH; y++) {
+    for (int32_t x = 0; x < kW; x++) {
+      const size_t i = static_cast<size_t>(y) * kW + x;
+      // Top 56 rows are Solid + Image (bit-exact); bottom gradient rows allow
+      // the standard 512-entry LUT tolerance (<= 4 per channel).
+      const int32_t tol = y >= 58 ? 4 : 0;
+      for (int shift = 0; shift < 32; shift += 8) {
+        const int32_t d = static_cast<int32_t>((ap[i] >> shift) & 0xff) -
+                          static_cast<int32_t>((lp[i] >> shift) & 0xff);
+        ASSERT_LE(std::abs(d), tol)
+            << "pixel (" << x << ", " << y << ") legacy=" << std::hex << lp[i]
+            << " accel=" << ap[i];
+      }
+    }
+  }
 }
 
 #endif  // SKITY_SW_ACCEL

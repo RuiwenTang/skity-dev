@@ -219,6 +219,8 @@ class SWCanvas : public Canvas {
     // paint.
     bool solid_resolved = false;
     Color4f solid_color{};
+    PMColor solid_pm = 0;
+    std::shared_ptr<ColorFilter> solid_color_filter;
     // Frozen at capture for shader / color-filter draws: the descriptor
     // folds the draw's CurrentTransform() into the gradient and image
     // inverse mappings, which differs per op - it cannot be re-derived at
