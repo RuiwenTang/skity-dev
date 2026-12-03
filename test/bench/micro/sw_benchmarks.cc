@@ -9,6 +9,7 @@
 #include "case/basic/example.hpp"
 #include "src/render/sw/sw_raster.hpp"
 #include "src/render/sw/sw_span_brush.hpp"
+#include "src/render/sw/sw_stack_blur.hpp"
 
 #ifdef SKITY_SW_ACCEL
 #include "src/graphic/blend_mode_priv.hpp"
@@ -395,6 +396,58 @@ static void BM_SWDrawBigImageWithBlur(benchmark::State& state) {
   }
 }
 BENCHMARK(BM_SWDrawBigImageWithBlur)->Unit(benchmark::kMicrosecond);
+
+#ifdef SKITY_SW_ACCEL
+static void BM_SWDrawBigImageWithBlurLegacy(benchmark::State& state) {
+  AccelToggle toggle(false);
+  BM_SWDrawBigImageWithBlur(state);
+}
+BENCHMARK(BM_SWDrawBigImageWithBlurLegacy)->Unit(benchmark::kMicrosecond);
+
+static void BM_SWStackBlur(benchmark::State& state) {
+  auto* ctx = skity::SWContext::Get();
+  const bool prev = ctx->ParallelEnabled();
+  ctx->SetParallelEnabled(false);
+  skity::Bitmap src(512, 512, skity::AlphaType::kPremul_AlphaType);
+  auto canvas = skity::Canvas::MakeSoftwareCanvas(&src);
+  skity::Paint bg;
+  bg.SetColor(skity::Color_WHITE);
+  canvas->DrawPaint(bg);
+  skity::example::basic::draw_canvas(canvas.get());
+
+  skity::Bitmap dst(512, 512, skity::AlphaType::kPremul_AlphaType);
+  for (auto _ : state) {
+    skity::SWStackBlur(&src, &dst, 20).Blur();
+  }
+  ctx->SetParallelEnabled(prev);
+}
+BENCHMARK(BM_SWStackBlur)->Unit(benchmark::kMicrosecond);
+
+static void BM_SWStackBlurLegacy(benchmark::State& state) {
+  AccelToggle toggle(false);
+  BM_SWStackBlur(state);
+}
+BENCHMARK(BM_SWStackBlurLegacy)->Unit(benchmark::kMicrosecond);
+
+static void BM_SWStackBlurParallel(benchmark::State& state) {
+  auto* ctx = skity::SWContext::Get();
+  const bool prev = ctx->ParallelEnabled();
+  ctx->SetParallelEnabled(true);
+  skity::Bitmap src(512, 512, skity::AlphaType::kPremul_AlphaType);
+  auto canvas = skity::Canvas::MakeSoftwareCanvas(&src);
+  skity::Paint bg;
+  bg.SetColor(skity::Color_WHITE);
+  canvas->DrawPaint(bg);
+  skity::example::basic::draw_canvas(canvas.get());
+
+  skity::Bitmap dst(512, 512, skity::AlphaType::kPremul_AlphaType);
+  for (auto _ : state) {
+    skity::SWStackBlur(&src, &dst, 20).Blur();
+  }
+  ctx->SetParallelEnabled(prev);
+}
+BENCHMARK(BM_SWStackBlurParallel)->Unit(benchmark::kMicrosecond);
+#endif
 
 // Down-scaled linear sampling: the fetch costs per pixel, not per source
 // image, so a half-size destination isolates the scaled-sampling path from

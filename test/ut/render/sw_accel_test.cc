@@ -17,6 +17,7 @@
 #include <skity/graphic/paint.hpp>
 #include <skity/recorder/picture_recorder.hpp>
 #include <skity/render/canvas.hpp>
+#include <skity/render/sw_context.hpp>
 #include <skity/text/font.hpp>
 #include <skity/text/text_blob.hpp>
 #include <vector>
@@ -27,6 +28,7 @@
 #include "src/render/sw/accel/sw_accel.hpp"
 #include "src/render/sw/sw_glyph_atlas.hpp"
 #include "src/render/sw/sw_render_target.hpp"
+#include "src/render/sw/sw_stack_blur.hpp"
 #include "src/text/scaler_context_desc.hpp"
 
 namespace {
@@ -2224,6 +2226,81 @@ TEST(SWAccel, ColorFilterCanvasAccelMatchesLegacy) {
         ASSERT_LE(std::abs(d), tol)
             << "pixel (" << x << ", " << y << ") legacy=" << std::hex << lp[i]
             << " accel=" << ap[i];
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// #5: StackBlur SIMD acceleration (serial + parallel, isotropic + anisotropic)
+// ---------------------------------------------------------------------------
+
+TEST(SWAccel, StackBlurMatchesScalarReference) {
+  struct SizeCase {
+    uint32_t w;
+    uint32_t h;
+  };
+  const SizeCase sizes[] = {
+      {1, 1}, {1, 17}, {19, 1}, {7, 5}, {37, 23}, {96, 80},
+  };
+  struct RadiusCase {
+    int32_t rx;
+    int32_t ry;
+  };
+  const RadiusCase radii[] = {
+      {1, 1}, {2, 2}, {5, 5}, {15, 3}, {10, 0}, {0, 10}, {20, 20}, {254, 254},
+  };
+
+  uint32_t state = 0xcafebabeu;
+  auto* ctx = skity::SWContext::Get();
+  const bool prev_parallel = ctx->ParallelEnabled();
+
+  for (const SizeCase& sz : sizes) {
+    for (skity::ColorType color_type :
+         {skity::ColorType::kRGBA, skity::ColorType::kBGRA}) {
+      skity::Bitmap src(sz.w, sz.h, skity::AlphaType::kPremul_AlphaType,
+                        color_type);
+      uint8_t* sp = src.GetPixelAddr();
+      const size_t total_bytes =
+          static_cast<size_t>(sz.w) * static_cast<size_t>(sz.h) * 4;
+      for (size_t i = 0; i < total_bytes; i++) {
+        sp[i] = static_cast<uint8_t>(NextRandom(state) & 0xff);
+      }
+
+      for (const RadiusCase& rc : radii) {
+        if (rc.rx == 254 &&
+            (sz.w > 37 || color_type == skity::ColorType::kBGRA)) {
+          continue;
+        }
+        skity::Bitmap scalar_dst(
+            sz.w, sz.h, skity::AlphaType::kPremul_AlphaType, color_type);
+        skity::Bitmap accel_dst(sz.w, sz.h, skity::AlphaType::kPremul_AlphaType,
+                                color_type);
+        skity::Bitmap parallel_dst(
+            sz.w, sz.h, skity::AlphaType::kPremul_AlphaType, color_type);
+
+        ctx->SetParallelEnabled(false);
+        skity::sw_accel::SetEnabled(false);
+        skity::SWStackBlur(&src, &scalar_dst, rc.rx, rc.ry).Blur();
+
+        skity::sw_accel::SetEnabled(true);
+        skity::SWStackBlur(&src, &accel_dst, rc.rx, rc.ry).Blur();
+
+        ctx->SetParallelEnabled(true);
+        skity::SWStackBlur(&src, &parallel_dst, rc.rx, rc.ry).Blur();
+        ctx->SetParallelEnabled(prev_parallel);
+
+        const uint8_t* ep = scalar_dst.GetPixelAddr();
+        const uint8_t* ap = accel_dst.GetPixelAddr();
+        const uint8_t* pp = parallel_dst.GetPixelAddr();
+        for (size_t i = 0; i < total_bytes; i++) {
+          ASSERT_EQ(ep[i], ap[i])
+              << "serial mismatch size=" << sz.w << "x" << sz.h
+              << " r=" << rc.rx << "," << rc.ry << " byte=" << i;
+          ASSERT_EQ(ep[i], pp[i])
+              << "parallel mismatch size=" << sz.w << "x" << sz.h
+              << " r=" << rc.rx << "," << rc.ry << " byte=" << i;
+        }
       }
     }
   }

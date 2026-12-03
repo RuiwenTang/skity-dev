@@ -4,11 +4,18 @@
 
 #include "src/render/sw/sw_stack_blur.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <glm/glm.hpp>
 #include <skity/graphic/bitmap.hpp>
+#include <skity/render/sw_context.hpp>
 #include <vector>
+
+#ifdef SKITY_SW_ACCEL
+#include "src/render/sw/accel/sw_accel.hpp"
+#endif
+#include "src/render/sw/sw_thread_pool.hpp"
 
 namespace skity {
 
@@ -23,6 +30,104 @@ SWStackBlur::SWStackBlur(Bitmap* src, Bitmap* dst, int32_t blur_radius_x,
       blur_radius_y_(std::min(blur_radius_y, 254)) {}
 
 void SWStackBlur::Blur() {
+  if (src_ == nullptr || dst_ == nullptr || src_->Width() == 0 ||
+      src_->Height() == 0) {
+    return;
+  }
+
+#ifdef SKITY_SW_ACCEL
+  const SWContext* ctx = SWContext::Get();
+  const bool four_byte_pixels = (src_->GetColorType() == ColorType::kRGBA ||
+                                 src_->GetColorType() == ColorType::kBGRA) &&
+                                dst_->GetColorType() == src_->GetColorType();
+  const bool can_accel = ctx->AccelEnabled() && four_byte_pixels &&
+                         dst_->Width() >= src_->Width() &&
+                         dst_->Height() >= src_->Height() &&
+                         sw_accel::Available();
+  if (can_accel) {
+    const int32_t width = static_cast<int32_t>(src_->Width());
+    const int32_t height = static_cast<int32_t>(src_->Height());
+    const uint8_t* src_addr = src_->GetPixelAddr();
+    uint8_t* dst_addr = dst_->GetPixelAddr();
+    const size_t src_row_bytes = src_->RowBytes();
+    const size_t dst_row_bytes = dst_->RowBytes();
+    const uint32_t workers = ctx->ThreadCount();
+    const bool parallel =
+        ctx->ParallelEnabled() && workers > 1 &&
+        static_cast<double>(width) * static_cast<double>(height) >=
+            static_cast<double>(ctx->MinParallelDrawArea());
+
+    if (blur_radius_x_ <= 1) {
+      if (src_addr != dst_addr) {
+        if (src_row_bytes == dst_row_bytes) {
+          std::memcpy(dst_addr, src_addr,
+                      src_row_bytes * static_cast<size_t>(height));
+        } else {
+          const size_t copy_bytes = static_cast<size_t>(width) * 4;
+          for (int32_t y = 0; y < height; y++) {
+            std::memcpy(dst_addr + static_cast<size_t>(y) * dst_row_bytes,
+                        src_addr + static_cast<size_t>(y) * src_row_bytes,
+                        copy_bytes);
+          }
+        }
+      }
+    } else if (parallel && height >= 8) {
+      // Split rows across workers, aligning boundaries to 4 rows for the
+      // 4-row interleaved horizontal kernel.
+      const uint32_t jobs =
+          std::min<uint32_t>(workers, static_cast<uint32_t>((height + 3) / 4));
+      const int32_t rows_per_job = ((height + static_cast<int32_t>(jobs) - 1) /
+                                        static_cast<int32_t>(jobs) +
+                                    3) &
+                                   ~3;
+      SWThreadPool::Get()->RunJobs(
+          jobs, workers,
+          [src_addr, src_row_bytes, dst_addr, dst_row_bytes, width, height,
+           rows_per_job, radius = blur_radius_x_](uint32_t index) {
+            const int32_t y0 = static_cast<int32_t>(index) * rows_per_job;
+            const int32_t y1 = std::min(height, y0 + rows_per_job);
+            if (y0 < y1) {
+              sw_accel::StackBlurHorizontal(src_addr, src_row_bytes, dst_addr,
+                                            dst_row_bytes, width, height,
+                                            radius, y0, y1);
+            }
+          });
+    } else {
+      sw_accel::StackBlurHorizontal(src_addr, src_row_bytes, dst_addr,
+                                    dst_row_bytes, width, height,
+                                    blur_radius_x_, 0, height);
+    }
+
+    if (blur_radius_y_ > 1) {
+      if (parallel && width >= 16) {
+        // Align column boundaries to 16 columns so every worker runs full
+        // multi-column SIMD strips (up to 512-bit) without false sharing.
+        const uint32_t jobs = std::min<uint32_t>(
+            workers, static_cast<uint32_t>((width + 15) / 16));
+        const int32_t cols_per_job = ((width + static_cast<int32_t>(jobs) - 1) /
+                                          static_cast<int32_t>(jobs) +
+                                      15) &
+                                     ~15;
+        SWThreadPool::Get()->RunJobs(
+            jobs, workers,
+            [dst_addr, dst_row_bytes, width, height, cols_per_job,
+             radius = blur_radius_y_](uint32_t index) {
+              const int32_t x0 = static_cast<int32_t>(index) * cols_per_job;
+              const int32_t x1 = std::min(width, x0 + cols_per_job);
+              if (x0 < x1) {
+                sw_accel::StackBlurVertical(dst_addr, dst_row_bytes, width,
+                                            height, radius, x0, x1);
+              }
+            });
+      } else {
+        sw_accel::StackBlurVertical(dst_addr, dst_row_bytes, width, height,
+                                    blur_radius_y_, 0, width);
+      }
+    }
+    return;
+  }
+#endif
+
   // A pass with radius <= 1 is the identity, but the horizontal pass must
   // still copy the source into dst so the vertical pass (and the caller)
   // sees the unmodified rows.
@@ -214,8 +319,8 @@ void SWStackBlur::BlurVertical(int32_t blur_radius_) {
 
     out_sum.r = pr * radius_plus_1;
     out_sum.g = pg * radius_plus_1;
-    out_sum.b = pg * radius_plus_1;
-    out_sum.a = pg * radius_plus_1;
+    out_sum.b = pb * radius_plus_1;
+    out_sum.a = pa * radius_plus_1;
 
     sum.r = pr * sum_factor;
     sum.g = pg * sum_factor;
@@ -233,10 +338,9 @@ void SWStackBlur::BlurVertical(int32_t blur_radius_) {
       p_stack++;
     }
 
-    int32_t yp = width;
-
     for (int32_t i = 1; i <= blur_radius_; i++) {
-      yi = (yp + x) << 2;
+      const int32_t row = i < height_minus_1 ? i : height_minus_1;
+      yi = (row * width + x) << 2;
 
       int32_t rbs = radius_plus_1 - i;
 
@@ -256,10 +360,6 @@ void SWStackBlur::BlurVertical(int32_t blur_radius_) {
       in_sum.a += pa;
 
       p_stack++;
-
-      if (i < height_minus_1) {
-        yp += width;
-      }
     }
 
     yi = x;

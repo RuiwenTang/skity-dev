@@ -102,6 +102,8 @@ HWY_EXPORT(ImageRunLinearSrcOverKernel);
 HWY_EXPORT(ApplyMaskRunKernel);
 HWY_EXPORT(MaskRunSrcKernel);
 HWY_EXPORT(MaskRunSrcOverKernel);
+HWY_EXPORT(StackBlurHorizontalKernel);
+HWY_EXPORT(StackBlurVerticalKernel);
 
 namespace {
 
@@ -764,6 +766,7 @@ bool g_available = false;
 
 bool ValidateGradients();
 bool ValidateGradientModes();
+bool ValidateStackBlur();
 
 void ValidateOnce() {
   // Same deterministic pattern shape as the unit tests: rows longer than a
@@ -934,7 +937,7 @@ void ValidateOnce() {
   // stage's `return false` keeps g_available false, so the renderer falls
   // back to the scalar path for the whole process.
   if (!ValidateGradients() || !ValidateImages() || !ValidateMasks() ||
-      !ValidateGradientModes()) {
+      !ValidateGradientModes() || !ValidateStackBlur()) {
     return;
   }
   g_available = true;
@@ -1251,6 +1254,101 @@ bool ValidateGradientModes() {
                           static_cast<int32_t>((expect >> shift) & 0xff);
         if ((d < 0 ? -d : d) > tolerance) {
           return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+const uint32_t kStackBlurMul[255] = {
+    512, 512, 456, 512, 328, 456, 335, 512, 405, 328, 271, 456, 388, 335, 292,
+    512, 454, 405, 364, 328, 298, 271, 496, 456, 420, 388, 360, 335, 312, 292,
+    273, 512, 482, 454, 428, 405, 383, 364, 345, 328, 312, 298, 284, 271, 259,
+    496, 475, 456, 437, 420, 404, 388, 374, 360, 347, 335, 323, 312, 302, 292,
+    282, 273, 265, 512, 497, 482, 468, 454, 441, 428, 417, 405, 394, 383, 373,
+    364, 354, 345, 337, 328, 320, 312, 305, 298, 291, 284, 278, 271, 265, 259,
+    507, 496, 485, 475, 465, 456, 446, 437, 428, 420, 412, 404, 396, 388, 381,
+    374, 367, 360, 354, 347, 341, 335, 329, 323, 318, 312, 307, 302, 297, 292,
+    287, 282, 278, 273, 269, 265, 261, 512, 505, 497, 489, 482, 475, 468, 461,
+    454, 447, 441, 435, 428, 422, 417, 411, 405, 399, 394, 389, 383, 378, 373,
+    368, 364, 359, 354, 350, 345, 341, 337, 332, 328, 324, 320, 316, 312, 309,
+    305, 301, 298, 294, 291, 287, 284, 281, 278, 274, 271, 268, 265, 262, 259,
+    257, 507, 501, 496, 491, 485, 480, 475, 470, 465, 460, 456, 451, 446, 442,
+    437, 433, 428, 424, 420, 416, 412, 408, 404, 400, 396, 392, 388, 385, 381,
+    377, 374, 370, 367, 363, 360, 357, 354, 350, 347, 344, 341, 338, 335, 332,
+    329, 326, 323, 320, 318, 315, 312, 310, 307, 304, 302, 299, 297, 294, 292,
+    289, 287, 285, 282, 280, 278, 275, 273, 271, 269, 267, 265, 263, 261, 259,
+};
+
+const int32_t kStackBlurShr[255] = {
+    9,  11, 12, 13, 13, 14, 14, 15, 15, 15, 15, 16, 16, 16, 16, 17, 17, 17, 17,
+    17, 17, 17, 18, 18, 18, 18, 18, 18, 18, 18, 18, 19, 19, 19, 19, 19, 19, 19,
+    19, 19, 19, 19, 19, 19, 19, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20,
+    20, 20, 20, 20, 20, 20, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21,
+    21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 22, 22, 22, 22, 22,
+    22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22,
+    22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 23, 23, 23, 23, 23, 23,
+    23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23,
+    23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23,
+    23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 24, 24, 24, 24, 24, 24, 24, 24, 24,
+    24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24,
+    24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24,
+    24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24,
+    24, 24, 24, 24, 24, 24, 24, 24,
+};
+
+// Direct O(r) per-pixel triangular-weight reference for StackBlur:
+// sum(x) = sum_{k=-r}^{r} (r + 1 - |k|) * pixel[clamp(x + k, 0, len - 1)],
+// out(x) = (sum(x) * mul_sum) >> shr_sum. Independent of the sliding-stack
+// recurrence, so ValidateStackBlur catches any off-by-one or ring bug.
+bool ValidateStackBlur() {
+  constexpr int32_t kW = 23;  // spans multi-column vector + tail
+  constexpr int32_t kH = 11;  // spans 4-row interleave + tail
+  uint8_t src[kW * kH * 4];
+  for (int32_t i = 0; i < kW * kH * 4; i++) {
+    src[i] = static_cast<uint8_t>((i * 73 + 19) & 0xff);
+  }
+  uint8_t dst[kW * kH * 4];
+  auto horiz = HWY_DYNAMIC_DISPATCH(StackBlurHorizontalKernel);
+  auto vert = HWY_DYNAMIC_DISPATCH(StackBlurVerticalKernel);
+
+  for (int32_t radius : {2, 7, 19}) {
+    const uint32_t mul = kStackBlurMul[radius];
+    const int32_t shr = kStackBlurShr[radius];
+    horiz(src, kW * 4, dst, kW * 4, kW, radius, mul, shr, 0, kH);
+    for (int32_t y = 0; y < kH; y++) {
+      for (int32_t x = 0; x < kW; x++) {
+        for (int c = 0; c < 4; c++) {
+          uint64_t acc = 0;
+          for (int32_t k = -radius; k <= radius; k++) {
+            const int32_t sx = std::max(0, std::min(kW - 1, x + k));
+            const uint64_t w = static_cast<uint64_t>(radius + 1 - std::abs(k));
+            acc += w * src[(y * kW + sx) * 4 + c];
+          }
+          const uint8_t expect = static_cast<uint8_t>((acc * mul) >> shr);
+          if (dst[(y * kW + x) * 4 + c] != expect) {
+            return false;
+          }
+        }
+      }
+    }
+    uint8_t v_in[kW * kH * 4];
+    memcpy(v_in, dst, sizeof(v_in));
+    vert(dst, kW * 4, kH, radius, mul, shr, 0, kW);
+    for (int32_t y = 0; y < kH; y++) {
+      for (int32_t x = 0; x < kW; x++) {
+        for (int c = 0; c < 4; c++) {
+          uint64_t acc = 0;
+          for (int32_t k = -radius; k <= radius; k++) {
+            const int32_t sy = std::max(0, std::min(kH - 1, y + k));
+            const uint64_t w = static_cast<uint64_t>(radius + 1 - std::abs(k));
+            acc += w * v_in[(sy * kW + x) * 4 + c];
+          }
+          const uint8_t expect = static_cast<uint8_t>((acc * mul) >> shr);
+          if (dst[(y * kW + x) * 4 + c] != expect) {
+            return false;
+          }
         }
       }
     }
@@ -1960,6 +2058,50 @@ bool BlendMaskRect(BlendMode mode, uint32_t src_pm, uint8_t global_alpha,
     }
     mask += mask_stride;
   }
+  return true;
+}
+
+bool StackBlurHorizontal(const uint8_t* src, size_t src_row_bytes, uint8_t* dst,
+                         size_t dst_row_bytes, int32_t width, int32_t height,
+                         int32_t radius, int32_t y_begin, int32_t y_end) {
+  if (!Available()) {
+    return false;
+  }
+  if (src == nullptr || dst == nullptr || width <= 0 || height <= 0 ||
+      radius < 2 || radius > 254 ||
+      src_row_bytes < static_cast<size_t>(width) * 4 ||
+      dst_row_bytes < static_cast<size_t>(width) * 4) {
+    return false;
+  }
+  const int32_t y0 = std::max<int32_t>(0, y_begin);
+  const int32_t y1 = std::min<int32_t>(height, y_end);
+  if (y0 >= y1) {
+    return true;
+  }
+  HWY_DYNAMIC_DISPATCH(StackBlurHorizontalKernel)
+  (src, src_row_bytes, dst, dst_row_bytes, width, radius, kStackBlurMul[radius],
+   kStackBlurShr[radius], y0, y1);
+  return true;
+}
+
+bool StackBlurVertical(uint8_t* dst, size_t row_bytes, int32_t width,
+                       int32_t height, int32_t radius, int32_t x_begin,
+                       int32_t x_end) {
+  if (!Available()) {
+    return false;
+  }
+  if (dst == nullptr || width <= 0 || height <= 0 || radius < 2 ||
+      radius > 254 || row_bytes < static_cast<size_t>(width) * 4) {
+    return false;
+  }
+  const int32_t x0 = std::max<int32_t>(0, x_begin);
+  const int32_t x1 = std::min<int32_t>(width, x_end);
+  if (x0 >= x1) {
+    return true;
+  }
+  HWY_DYNAMIC_DISPATCH(StackBlurVerticalKernel)
+  (dst, row_bytes, height, radius, kStackBlurMul[radius], kStackBlurShr[radius],
+   x0, x1);
   return true;
 }
 
