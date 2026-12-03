@@ -74,6 +74,71 @@ bool FillSolidSpans(BlendMode mode, uint32_t src_pm, uint8_t* dst_base,
                     size_t row_bytes, int32_t width, int32_t height,
                     const Span* spans, size_t span_count);
 
+// Fills an integer pixel rectangle [x, x+width) x [y, y+height) at full
+// coverage (255), clipping to [0, dst_width) x [0, dst_height). Avoids Span
+// list materialization for axis-aligned DrawRect / DrawPaint fast paths.
+bool FillSolidRect(BlendMode mode, uint32_t src_pm, uint8_t* dst_base,
+                   size_t row_bytes, int32_t dst_width, int32_t dst_height,
+                   int32_t x, int32_t y, int32_t width, int32_t height);
+
+// Pre-resolved dispatch state for row-direct solid blitting: initialized once
+// per draw so per-row / per-run callbacks invoke the SIMD kernels directly
+// without repeating Validate / mode dispatch lookups.
+struct SolidBlitter {
+  using RunFn = void (*)(uint8_t*, size_t, uint32_t);
+  using CoverFn = void (*)(uint8_t*, size_t, uint32_t, uint32_t);
+  using ApplyCoverFn = void (*)(uint8_t*, const uint8_t*, size_t, uint32_t);
+  using MaskFn = void (*)(uint8_t*, const uint8_t*, size_t, uint32_t, uint32_t);
+  using ApplyMaskFn = void (*)(uint8_t*, const uint8_t*, const uint8_t*,
+                               size_t);
+
+  uint8_t* dst_base = nullptr;
+  size_t row_bytes = 0;
+  int32_t dst_width = 0;
+  int32_t dst_height = 0;
+  uint32_t src_pm = 0;
+  BlendMode mode = BlendMode::kSrcOver;
+  RunFn run_kernel = nullptr;
+  CoverFn src_over_cover = nullptr;
+  ApplyCoverFn apply_cover = nullptr;
+  MaskFn mask_kernel = nullptr;
+  ApplyMaskFn apply_mask = nullptr;
+  bool needs_dst_copy = false;
+  bool is_noop = false;
+};
+
+// Initializes a SolidBlitter for a premul kRGBA destination surface. Returns
+// false when the accelerator is unavailable or mode is unsupported.
+bool InitSolidBlitter(BlendMode mode, uint32_t src_pm, uint8_t* dst_base,
+                      size_t row_bytes, int32_t dst_width, int32_t dst_height,
+                      SolidBlitter* out);
+
+// Blends one constant-coverage horizontal span [x, x+len) on row y using a
+// pre-initialized SolidBlitter (clips x/y against destination bounds).
+void BlitSolidSpan(const SolidBlitter& blitter, int32_t x, int32_t y,
+                   int32_t len, uint8_t cover);
+
+// Blends one per-pixel A8 mask row [x, x+len) on row y using a pre-initialized
+// SolidBlitter (clips x/y against destination bounds).
+void BlitSolidMaskRow(const SolidBlitter& blitter, int32_t x, int32_t y,
+                      const uint8_t* mask, int32_t len);
+
+// Multiplies two A8 coverage rows in-place:
+// dst[i] = MulDiv255Round(dst[i], src[i]), bit-exact with scalar.
+// Falls back to scalar automatically if the accelerator is unavailable.
+void MulAlphaRow(uint8_t* dst, const uint8_t* src, size_t count);
+
+// Accumulates a constant alpha into a uint16_t coverage row: dst[i] += alpha.
+void AddCoverageRun(uint16_t* dst, size_t count, uint8_t alpha);
+
+// Accumulates per-pixel uint8_t alphas into a uint16_t coverage row:
+// dst[i] += alphas[i].
+void AddCoverageAlphas(uint16_t* dst, const uint8_t* alphas, size_t count);
+
+// Clamps uint16_t coverage values into uint8_t [0, 255]:
+// dst[i] = src[i] >= 255 ? 255 : static_cast<uint8_t>(src[i]).
+void ClampCoverageRow(const uint16_t* src, uint8_t* dst, size_t count);
+
 // Returns true when FillSolidSpans supports the blend mode.
 bool SupportsSolidMode(BlendMode mode);
 

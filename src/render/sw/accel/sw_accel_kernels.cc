@@ -2835,6 +2835,105 @@ void StackBlurVerticalKernel(uint8_t* dst, size_t row_bytes, int32_t height,
   }
 }
 
+void MulAlphaRowKernel(uint8_t* dst, const uint8_t* src, size_t count) {
+  size_t i = 0;
+  if constexpr (HWY_MAX_BYTES >= 16) {
+    const hn::CappedTag<uint8_t, 64> d8;
+    const hn::Half<decltype(d8)> d8h;
+    const hn::Rebind<uint16_t, decltype(d8h)> d16;
+    const size_t n8 = hn::Lanes(d8);
+    const size_t n16 = hn::Lanes(d16);
+    const auto half = hn::Set(d16, static_cast<uint16_t>(128));
+    for (; i + n8 <= count; i += n8) {
+      const auto a8 = hn::LoadU(d8, dst + i);
+      const auto b8 = hn::LoadU(d8, src + i);
+      const auto a_lo = hn::PromoteTo(d16, hn::LowerHalf(d8h, a8));
+      const auto a_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, a8));
+      const auto b_lo = hn::PromoteTo(d16, hn::LowerHalf(d8h, b8));
+      const auto b_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, b8));
+      const auto p_lo = hn::Add(hn::Mul(a_lo, b_lo), half);
+      const auto p_hi = hn::Add(hn::Mul(a_hi, b_hi), half);
+      const auto r_lo =
+          hn::ShiftRight<8>(hn::Add(p_lo, hn::ShiftRight<8>(p_lo)));
+      const auto r_hi =
+          hn::ShiftRight<8>(hn::Add(p_hi, hn::ShiftRight<8>(p_hi)));
+      hn::StoreU(
+          hn::Combine(d8, hn::TruncateTo(d8h, r_hi), hn::TruncateTo(d8h, r_lo)),
+          d8, dst + i);
+    }
+    for (; i + n16 <= count; i += n16) {
+      const auto a = hn::PromoteTo(d16, hn::LoadU(d8h, dst + i));
+      const auto b = hn::PromoteTo(d16, hn::LoadU(d8h, src + i));
+      const auto p = hn::Add(hn::Mul(a, b), half);
+      const auto r = hn::ShiftRight<8>(hn::Add(p, hn::ShiftRight<8>(p)));
+      hn::StoreU(hn::TruncateTo(d8h, r), d8h, dst + i);
+    }
+  }
+  for (; i < count; i++) {
+    const uint32_t prod =
+        static_cast<uint32_t>(dst[i]) * static_cast<uint32_t>(src[i]) + 128u;
+    dst[i] = static_cast<uint8_t>((prod + (prod >> 8)) >> 8);
+  }
+}
+
+void AddCoverageRunKernel(uint16_t* dst, size_t count, uint32_t alpha) {
+  size_t i = 0;
+  if constexpr (HWY_MAX_BYTES >= 16) {
+    const hn::CappedTag<uint16_t, 32> d16;
+    const size_t n = hn::Lanes(d16);
+    const auto a = hn::Set(d16, static_cast<uint16_t>(alpha));
+    for (; i + n <= count; i += n) {
+      hn::StoreU(hn::Add(hn::LoadU(d16, dst + i), a), d16, dst + i);
+    }
+  }
+  for (; i < count; i++) {
+    dst[i] = static_cast<uint16_t>(dst[i] + alpha);
+  }
+}
+
+void AddCoverageAlphasKernel(uint16_t* dst, const uint8_t* alphas,
+                             size_t count) {
+  size_t i = 0;
+  if constexpr (HWY_MAX_BYTES >= 16) {
+    const hn::CappedTag<uint16_t, 32> d16;
+    const hn::Rebind<uint8_t, decltype(d16)> d8;
+    const size_t n = hn::Lanes(d16);
+    for (; i + n <= count; i += n) {
+      const auto a = hn::PromoteTo(d16, hn::LoadU(d8, alphas + i));
+      hn::StoreU(hn::Add(hn::LoadU(d16, dst + i), a), d16, dst + i);
+    }
+  }
+  for (; i < count; i++) {
+    dst[i] = static_cast<uint16_t>(dst[i] + alphas[i]);
+  }
+}
+
+void ClampCoverageRowKernel(const uint16_t* src, uint8_t* dst, size_t count) {
+  size_t i = 0;
+  if constexpr (HWY_MAX_BYTES >= 16) {
+    const hn::CappedTag<uint8_t, 64> d8;
+    const hn::Half<decltype(d8)> d8h;
+    const hn::Rebind<uint16_t, decltype(d8h)> d16;
+    const size_t n8 = hn::Lanes(d8);
+    const size_t n16 = hn::Lanes(d16);
+    const auto max_v = hn::Set(d16, static_cast<uint16_t>(255));
+    for (; i + n8 <= count; i += n8) {
+      const auto lo = hn::Min(hn::LoadU(d16, src + i), max_v);
+      const auto hi = hn::Min(hn::LoadU(d16, src + i + n16), max_v);
+      hn::StoreU(
+          hn::Combine(d8, hn::TruncateTo(d8h, hi), hn::TruncateTo(d8h, lo)), d8,
+          dst + i);
+    }
+    for (; i + n16 <= count; i += n16) {
+      const auto v = hn::Min(hn::LoadU(d16, src + i), max_v);
+      hn::StoreU(hn::TruncateTo(d8h, v), d8h, dst + i);
+    }
+  }
+  for (; i < count; i++) {
+    dst[i] = src[i] >= 255 ? 255 : static_cast<uint8_t>(src[i]);
+  }
+}
+
 }  // namespace HWY_NAMESPACE
 }  // namespace sw_accel
 }  // namespace skity

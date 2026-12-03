@@ -948,6 +948,84 @@ void BM_SWDisplayListMixedFrameParallel(benchmark::State& state) {
   RunDisplayListMixedFrame(state, true);
 }
 
+#ifdef SKITY_SW_ACCEL
+void RunPathClippedShapes(benchmark::State& state, bool accel_enabled) {
+  AccelToggle toggle(accel_enabled);
+  skity::Bitmap bitmap(512, 512, skity::AlphaType::kPremul_AlphaType);
+  auto canvas = skity::Canvas::MakeSoftwareCanvas(&bitmap);
+  skity::Path clip_path;
+  clip_path.AddCircle(256.f, 256.f, 200.f);
+  skity::Path star;
+  star.SetFillType(skity::Path::PathFillType::kEvenOdd);
+  star.MoveTo(256.f, 36.f);
+  star.LineTo(120.f, 460.f);
+  star.LineTo(460.f, 180.f);
+  star.LineTo(52.f, 180.f);
+  star.LineTo(392.f, 460.f);
+  star.Close();
+
+  skity::Paint paint;
+  paint.SetAntiAlias(true);
+  paint.SetColor(skity::ColorSetARGB(180, 60, 130, 220));
+  canvas->Save();
+  canvas->ClipPath(clip_path);
+  for (auto _ : state) {
+    canvas->DrawPath(star, paint);
+    benchmark::ClobberMemory();
+  }
+  canvas->Restore();
+}
+
+void BM_SWDrawPathClippedShapes(benchmark::State& state) {
+  RunPathClippedShapes(state, true);
+}
+
+void BM_SWDrawPathClippedShapesLegacy(benchmark::State& state) {
+  RunPathClippedShapes(state, false);
+}
+
+void RunPathClippedText(benchmark::State& state, bool accel_enabled) {
+  AccelToggle toggle(accel_enabled);
+  auto typeface = skity::Typeface::GetDefaultTypeface();
+  if (!typeface) {
+    state.SkipWithError("no default typeface");
+    return;
+  }
+  skity::Bitmap bitmap(640, 200, skity::AlphaType::kPremul_AlphaType);
+  auto canvas = skity::Canvas::MakeSoftwareCanvas(&bitmap);
+  skity::Paint paint;
+  paint.SetTypeface(typeface);
+  paint.SetTextSize(28.f);
+  paint.SetAntiAlias(true);
+  paint.SetColor(skity::ColorSetARGB(230, 20, 30, 50));
+  auto blob = skity::TextBlobBuilder().BuildTextBlob(
+      "Path-clipped text benchmark 0123456789", paint);
+  if (!blob) {
+    state.SkipWithError("text blob build failed");
+    return;
+  }
+  skity::Path clip_path;
+  clip_path.AddRRect(skity::RRect::MakeRectXY(
+      skity::Rect::MakeXYWH(12.f, 12.f, 616.f, 176.f), 32.f, 32.f));
+  canvas->Save();
+  canvas->ClipPath(clip_path);
+  for (auto _ : state) {
+    canvas->DrawTextBlob(blob.get(), 20.f, 80.f, paint);
+    canvas->DrawTextBlob(blob.get(), 20.f, 140.f, paint);
+    benchmark::ClobberMemory();
+  }
+  canvas->Restore();
+}
+
+void BM_SWDrawPathClippedText(benchmark::State& state) {
+  RunPathClippedText(state, true);
+}
+
+void BM_SWDrawPathClippedTextLegacy(benchmark::State& state) {
+  RunPathClippedText(state, false);
+}
+#endif
+
 }  // namespace
 
 BENCHMARK(BM_SWBandSweepSerial)
@@ -982,3 +1060,9 @@ BENCHMARK(BM_SWDisplayListSmallRectsSerial)->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_SWDisplayListSmallRectsParallel)->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_SWDisplayListMixedFrameSerial)->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_SWDisplayListMixedFrameParallel)->Unit(benchmark::kMicrosecond);
+#ifdef SKITY_SW_ACCEL
+BENCHMARK(BM_SWDrawPathClippedShapes)->Unit(benchmark::kMicrosecond);
+BENCHMARK(BM_SWDrawPathClippedShapesLegacy)->Unit(benchmark::kMicrosecond);
+BENCHMARK(BM_SWDrawPathClippedText)->Unit(benchmark::kMicrosecond);
+BENCHMARK(BM_SWDrawPathClippedTextLegacy)->Unit(benchmark::kMicrosecond);
+#endif

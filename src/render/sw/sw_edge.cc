@@ -5,10 +5,15 @@
 
 #include "src/render/sw/sw_edge.hpp"
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdlib>
+#include <limits>
 #include <utility>
 
+#include "src/geometry/conic.hpp"
+#include "src/geometry/cubic.hpp"
 #include "src/geometry/geometry.hpp"
 #include "src/geometry/math.hpp"
 #include "src/graphic/path_priv.hpp"
@@ -296,13 +301,64 @@ void SWQuadEdge::KeepContinuous() {
   snapped_y = y;
 }
 
+SWEdgeBuilder::ClipRange SWEdgeBuilder::MakeClipRange(const Rect& bounds) {
+  ClipRange range;
+  const int accuracy = SWEdge::kDefaultAccuracy;
+  const int multiplier = (1 << SWEdge::kDefaultAccuracy);
+  // SWFixed is 16.16 signed (range [-32768, 32768)); guard against sentinel
+  // cull rects such as SWRaster::kCullRect (+/-1e9).
+  constexpr float kMaxClipCoord = 16000.f;
+  const float top = std::floor(bounds.Top());
+  const float bottom = std::ceil(bounds.Bottom());
+  if (top > -kMaxClipCoord && top < kMaxClipCoord) {
+    range.has_top = true;
+    range.top = SWEdge::SnapY(
+        SWFDot6ToFixed(SkScalarToFDot6(top * multiplier)) >> accuracy);
+  }
+  if (bottom > -kMaxClipCoord && bottom < kMaxClipCoord) {
+    range.has_bottom = true;
+    range.bottom = SWEdge::SnapY(
+        SWFDot6ToFixed(SkScalarToFDot6(bottom * multiplier)) >> accuracy);
+  }
+  return range;
+}
+
+SWEdge* SWEdgeBuilder::AllocLine() {
+  if (line_count_ < kInlineLines) {
+    return &inline_lines_[line_count_++];
+  }
+  const size_t overflow_index = line_count_ - kInlineLines;
+  const size_t block_index = overflow_index / kOverflowLines;
+  const size_t slot = overflow_index % kOverflowLines;
+  if (block_index >= overflow_lines_.size()) {
+    overflow_lines_.push_back(std::make_unique<SWEdge[]>(kOverflowLines));
+  }
+  line_count_++;
+  return &overflow_lines_[block_index][slot];
+}
+
+SWQuadEdge* SWEdgeBuilder::AllocQuad() {
+  if (quad_count_ < kInlineQuads) {
+    return &inline_quads_[quad_count_++];
+  }
+  const size_t overflow_index = quad_count_ - kInlineQuads;
+  const size_t block_index = overflow_index / kOverflowQuads;
+  const size_t slot = overflow_index % kOverflowQuads;
+  if (block_index >= overflow_quads_.size()) {
+    overflow_quads_.push_back(std::make_unique<SWQuadEdge[]>(kOverflowQuads));
+  }
+  quad_count_++;
+  return &overflow_quads_[block_index][slot];
+}
+
 int SWEdgeBuilder::BuildEdges(const Path& path, const Rect& scan_bounds) {
+  const ClipRange clip = MakeClipRange(scan_bounds);
   PathEdgeIter iter(path);
   while (auto e = iter.next()) {
     switch (e.edge) {
       case PathEdgeIter::Edge::kLine: {
         Point line[2] = {ToPoint(e.GetPoint2D(0)), ToPoint(e.GetPoint2D(1))};
-        AddLine(line, scan_bounds);
+        AddLine(line, clip);
         break;
       }
       case PathEdgeIter::Edge::kQuad: {
@@ -311,7 +367,7 @@ int SWEdgeBuilder::BuildEdges(const Path& path, const Rect& scan_bounds) {
         Point mono_x[5];
         int n = ChopQuadAtYExtrema(quad, mono_x);
         for (int i = 0; i <= n; i++) {
-          this->AddQuad(&mono_x[i * 2], scan_bounds);
+          this->AddQuad(&mono_x[i * 2], clip);
         }
         break;
       }
@@ -319,22 +375,115 @@ int SWEdgeBuilder::BuildEdges(const Path& path, const Rect& scan_bounds) {
         break;
     }
   }
-  return edges_.size();
+  return static_cast<int>(edges_.size());
 }
 
-void SWEdgeBuilder::AddLine(const Point pts[], const Rect& scan_bounds) {
-  auto edge = std::make_unique<SWEdge>();
-  if (edge->SetLine(pts[0], pts[1]) &&
-      !edge->CanBeIgnored(scan_bounds, edge->upper_y, edge->lower_y)) {
-    edges_.push_back(std::move(edge));
+int SWEdgeBuilder::BuildEdges(const Path& path, const Matrix& transform,
+                              const Rect& clip_bounds, Rect* out_bounds) {
+  const bool identity = transform.IsIdentity();
+  const auto xform = [&](Vec2 v) -> Point {
+    const Point p{v.x, v.y, 0.f, 1.f};
+    return identity ? p : (transform * p);
+  };
+  float min_x = std::numeric_limits<float>::infinity();
+  float min_y = std::numeric_limits<float>::infinity();
+  float max_x = -std::numeric_limits<float>::infinity();
+  float max_y = -std::numeric_limits<float>::infinity();
+  const auto grow_bounds = [&](const Point& p) {
+    if (p.x < min_x) min_x = p.x;
+    if (p.y < min_y) min_y = p.y;
+    if (p.x > max_x) max_x = p.x;
+    if (p.y > max_y) max_y = p.y;
+  };
+  const ClipRange clip = MakeClipRange(clip_bounds);
+
+  auto emit_quad = [&](const Point quad[3]) {
+    grow_bounds(quad[0]);
+    grow_bounds(quad[1]);
+    grow_bounds(quad[2]);
+    Point mono_x[5];
+    int n = ChopQuadAtYExtrema(quad, mono_x);
+    for (int i = 0; i <= n; i++) {
+      this->AddQuad(&mono_x[i * 2], clip);
+    }
+  };
+
+  PathEdgeIter iter(path);
+  while (auto e = iter.next()) {
+    switch (e.edge) {
+      case PathEdgeIter::Edge::kLine: {
+        Point line[2] = {xform(e.GetPoint2D(0)), xform(e.GetPoint2D(1))};
+        grow_bounds(line[0]);
+        grow_bounds(line[1]);
+        AddLine(line, clip);
+        break;
+      }
+      case PathEdgeIter::Edge::kQuad: {
+        Point quad[3] = {xform(e.GetPoint2D(0)), xform(e.GetPoint2D(1)),
+                         xform(e.GetPoint2D(2))};
+        emit_quad(quad);
+        break;
+      }
+      case PathEdgeIter::Edge::kConic: {
+        Vec2 src[3] = {e.GetPoint2D(0), e.GetPoint2D(1), e.GetPoint2D(2)};
+        Conic conic;
+        conic.Set(src, iter.conicWeight());
+        constexpr auto kPow2 = 1;
+        constexpr auto kQuadCount = 1 + (2 * (1 << kPow2));
+        Point local_quads[kQuadCount];
+        conic.ChopIntoQuadsPOW2(local_quads, kPow2);
+        Point xformed[kQuadCount];
+        for (int i = 0; i < kQuadCount; i++) {
+          xformed[i] = identity
+                           ? local_quads[i]
+                           : (transform * Point{local_quads[i].x,
+                                                local_quads[i].y, 0.f, 1.f});
+        }
+        emit_quad(&xformed[0]);
+        emit_quad(&xformed[2]);
+        break;
+      }
+      case PathEdgeIter::Edge::kCubic: {
+        Cubic cubic(e.GetPoint2D(0), e.GetPoint2D(1), e.GetPoint2D(2),
+                    e.GetPoint2D(3));
+        std::vector<std::array<Vec2, 3>> quads = cubic.ToQuads();
+        for (const auto& q : quads) {
+          Point xformed[3] = {xform(q[0]), xform(q[1]), xform(q[2])};
+          emit_quad(xformed);
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  if (out_bounds != nullptr) {
+    if (min_x <= max_x && min_y <= max_y) {
+      *out_bounds = Rect::MakeLTRB(min_x, min_y, max_x, max_y);
+    } else {
+      out_bounds->SetEmpty();
+    }
+  }
+  return static_cast<int>(edges_.size());
+}
+
+void SWEdgeBuilder::AddLine(const Point pts[], const ClipRange& clip) {
+  SWEdge tmp;
+  if (tmp.SetLine(pts[0], pts[1]) &&
+      !clip.CanIgnore(tmp.upper_y, tmp.lower_y)) {
+    SWEdge* slot = AllocLine();
+    *slot = tmp;
+    edges_.push_back(slot);
   }
 }
 
-void SWEdgeBuilder::AddQuad(const Point pts[], const Rect& scan_bounds) {
-  auto edge = std::make_unique<SWQuadEdge>();
-  if (edge->SetQuad(pts) &&
-      !edge->CanBeIgnored(scan_bounds, edge->q_first_y, edge->q_last_y)) {
-    edges_.push_back(std::move(edge));
+void SWEdgeBuilder::AddQuad(const Point pts[], const ClipRange& clip) {
+  SWQuadEdge tmp;
+  if (tmp.SetQuad(pts) && !clip.CanIgnore(tmp.q_first_y, tmp.q_last_y)) {
+    SWQuadEdge* slot = AllocQuad();
+    *slot = tmp;
+    edges_.push_back(slot);
   }
 }
 

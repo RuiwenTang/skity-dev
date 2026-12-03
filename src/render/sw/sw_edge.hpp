@@ -88,13 +88,43 @@ struct SWQuadEdge : public SWEdge {
 class SWEdgeBuilder {
  public:
   int BuildEdges(const Path& path, const Rect& scan_bounds);
-  std::vector<std::unique_ptr<SWEdge>>& GetEdges() { return edges_; }
+  // Single-pass transform + conic/cubic-to-quad decomposition + edge build.
+  // Populates out_bounds with the tight bounding box of the transformed quad
+  // control points (matching Stroke::QuadPath + CopyWithMatrix + GetBounds).
+  int BuildEdges(const Path& path, const Matrix& transform,
+                 const Rect& clip_bounds, Rect* out_bounds);
+  std::vector<SWEdge*>& GetEdges() { return edges_; }
 
  private:
-  void AddLine(const Point pts[], const Rect& scan_bounds);
-  void AddQuad(const Point pts[], const Rect& scan_bounds);
+  struct ClipRange {
+    bool has_top = false;
+    bool has_bottom = false;
+    SWFixed top = SW_MinS32;
+    SWFixed bottom = SW_MaxS32;
 
-  std::vector<std::unique_ptr<SWEdge>> edges_;
+    bool CanIgnore(SWFixed y0, SWFixed y1) const {
+      return (has_bottom && y0 >= bottom) || (has_top && y1 <= top);
+    }
+  };
+
+  static ClipRange MakeClipRange(const Rect& bounds);
+  SWEdge* AllocLine();
+  SWQuadEdge* AllocQuad();
+  void AddLine(const Point pts[], const ClipRange& clip);
+  void AddQuad(const Point pts[], const ClipRange& clip);
+
+  static constexpr size_t kInlineLines = 64;
+  static constexpr size_t kInlineQuads = 32;
+  static constexpr size_t kOverflowLines = 256;
+  static constexpr size_t kOverflowQuads = 128;
+
+  SWEdge inline_lines_[kInlineLines];
+  SWQuadEdge inline_quads_[kInlineQuads];
+  size_t line_count_ = 0;
+  size_t quad_count_ = 0;
+  std::vector<std::unique_ptr<SWEdge[]>> overflow_lines_;
+  std::vector<std::unique_ptr<SWQuadEdge[]>> overflow_quads_;
+  std::vector<SWEdge*> edges_;
 };
 
 }  // namespace skity

@@ -115,6 +115,8 @@ class SWCanvas : public Canvas {
 
   void OnDrawPath(const Path& path, const Paint& paint) override;
 
+  void OnDrawRect(const Rect& rect, const Paint& paint) override;
+
   void OnDrawPaint(const Paint& paint) override;
 
   void OnSaveLayer(const Rect& bounds, const Paint& paint) override;
@@ -165,6 +167,19 @@ class SWCanvas : public Canvas {
   // parallel blending is bit-identical to serial.
   void RasterAndBlend(Path const& path, Matrix const& transform,
                       Rect const& clip_bounds, Paint const& paint, bool stroke);
+
+  // Blends a precomputed span list (e.g., from the integer-rect fast path)
+  // through the exact same deferred-capture / band-parallel / serial-brush
+  // pipeline as RasterAndBlend.
+  void BlendSpans(std::vector<Span> spans, Rect const& bounds,
+                  Rect const& clip_bounds, Paint const& paint, bool stroke);
+
+  // Attempts row-direct solid rasterization + SIMD blitting straight from
+  // CoverageRowBuffer without materializing a Span vector. Returns true if
+  // handled.
+  bool TryRasterAndBlendDirectSolid(Path const& path, Matrix const& transform,
+                                    Rect const& clip_bounds, Paint const& paint,
+                                    bool stroke, bool allow_parallel_defer);
 
   BrushDescriptor MakeBrushDescriptor(Paint const& paint, bool stroke,
                                       Rect const& bounds);

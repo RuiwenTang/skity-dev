@@ -39,9 +39,20 @@ namespace skity {
 // of bounds.
 class CoverageRowBuffer {
  public:
+  // Optional row-direct callback sink. When attached, completed scanlines are
+  // flushed directly to the sink instead of materializing into `spans_`.
+  struct RowSink {
+    void* ctx = nullptr;
+    void (*emit_span)(void* ctx, int32_t x, int32_t y, int32_t len,
+                      uint8_t cover) = nullptr;
+    void (*emit_alphas)(void* ctx, int32_t x, int32_t y, const uint8_t* alphas,
+                        int32_t len) = nullptr;
+  };
+
   // Coverage can be added to [left, left + width) horizontally; rows with
   // y < top are dropped.
-  CoverageRowBuffer(int left, int width, int top);
+  CoverageRowBuffer(int left, int width, int top, const RowSink* sink = nullptr,
+                    bool use_simd = false);
 
   CoverageRowBuffer(const CoverageRowBuffer&) = delete;
   CoverageRowBuffer& operator=(const CoverageRowBuffer&) = delete;
@@ -51,6 +62,11 @@ class CoverageRowBuffer {
   // not overlap other direct runs of the same row.
   void AddDirectRun(int x, int y, int len, uint8_t alpha);
 
+  // Appends len per-pixel alphas on a full-alpha sub-scanline. In row-direct
+  // mode with an alpha sink, routes into the dense row so contiguous AA edge
+  // pixels flush as one SIMD mask run instead of len 1-pixel spans.
+  void AddDirectAlphas(int x, int y, const uint8_t* alphas, int len);
+
   // Accumulates a constant-alpha run of len pixels starting at x into the
   // dense row buffer for device row y.
   void AddRun(int x, int y, int len, uint8_t alpha);
@@ -58,6 +74,10 @@ class CoverageRowBuffer {
   // Accumulates len per-pixel alphas starting at x into the dense row
   // buffer for device row y.
   void AddAlphas(int x, int y, const uint8_t* alphas, int len);
+
+  // Flushes the pending row (if any) without moving spans (for row-direct
+  // sinks).
+  void Finish();
 
   // Flushes the pending row (if any) and returns all accumulated spans.
   std::vector<Span> TakeSpans();
@@ -67,26 +87,47 @@ class CoverageRowBuffer {
   bool HasPendingRow() const { return curr_y_ != SW_NaN32; }
 
  private:
+  // Ensures dense row storage is allocated and zeroed before first dense write.
+  void EnsureDenseRow();
   // Flushes the pending row (if any) and makes the buffers ready for row y.
   void SwitchRow(int y);
-  // Coalesces the pending row into spans_.
+  // Coalesces the pending row into spans_ (or streams it to sink_).
   void FlushRow();
+  void FlushRowToSink();
   // Emits a direct run, merging into the previous span when adjacent.
   void EmitSpan(int x, int y, int len, uint8_t cover);
+  // Appends a direct run into inline/overflow storage.
+  void PushDirectRun(const Span& run);
+  Span* DirectRunsData();
+  size_t DirectRunsSize() const;
+  void ClearDirectRuns();
   // Adds every pending direct run into the dense accumulator (summing with
   // the dense coverage, which the flush clamps once) and clears the run
   // list. Used when direct runs and dense coverage overlap, so each pixel
   // receives exactly one blended contribution.
   void FoldDirectRunsIntoDense();
 
-  std::vector<uint16_t> row_;
+  static constexpr int32_t kInlineRowWidth = 1024;
+  static constexpr size_t kInlineDirectRuns = 32;
+
+  uint16_t inline_row_[kInlineRowWidth];
+  std::vector<uint16_t> heap_row_;
+  uint16_t* row_ = nullptr;
+  bool row_initialized_ = false;
+
   // Direct (non-accumulated) constant runs of the pending row, plus their
   // [min x, max end) extent used to detect overlaps at O(1) before falling
   // back to the dense accumulator.
-  std::vector<Span> direct_runs_;
+  Span inline_direct_[kInlineDirectRuns];
+  size_t inline_direct_count_ = 0;
+  std::vector<Span> heap_direct_;
+  bool using_heap_direct_ = false;
   int32_t direct_lo_ = 0;
   int32_t direct_hi_ = 0;
+
   std::vector<Span> spans_;
+  RowSink sink_{};
+  bool use_simd_ = false;
   int32_t curr_y_ = SW_NaN32;
   int32_t left_;
   int32_t width_;

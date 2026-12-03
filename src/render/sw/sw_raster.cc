@@ -9,11 +9,15 @@
 #include <cassert>
 #include <cmath>
 #include <cstddef>
-#include <skity/geometry/stroke.hpp>
 
 #include "src/logging.hpp"
 #include "src/render/sw/sw_coverage_row_buffer.hpp"
 #include "src/tracing.hpp"
+#ifdef SKITY_SW_ACCEL
+#include <skity/render/sw_context.hpp>
+
+#include "src/render/sw/accel/sw_accel.hpp"
+#endif
 
 namespace skity {
 
@@ -321,11 +325,7 @@ static void blit_aaa_trapezoid_row(CoverageRowBuffer* buffer, int y, SWFixed ul,
   }
 
   if (fullAlpha == 0xFF) {
-    for (int i = 0; i < len; ++i) {
-      if (alphas[i] != 0) {
-        buffer->AddDirectRun(L + i, y, 1, alphas[i]);
-      }
-    }
+    buffer->AddDirectAlphas(L, y, alphas, len);
   } else {
     buffer->AddAlphas(L, y, alphas, len);
   }
@@ -536,38 +536,36 @@ void WalkEdges(SWEdge* prev_head, SWEdge* next_tail,
   }
 }
 
-static void SortEdges(std::vector<std::unique_ptr<SWEdge>>& edges) {
-  std::sort(
-      edges.begin(), edges.end(),
-      [](const std::unique_ptr<SWEdge>& a, const std::unique_ptr<SWEdge>& b) {
-        int valuea = a.get()->upper_y;
-        int valueb = b.get()->upper_y;
+static void SortEdges(std::vector<SWEdge*>& edges) {
+  std::sort(edges.begin(), edges.end(), [](const SWEdge* a, const SWEdge* b) {
+    int valuea = a->upper_y;
+    int valueb = b->upper_y;
 
-        if (valuea == valueb) {
-          valuea = a.get()->x;
-          valueb = b.get()->x;
-        }
+    if (valuea == valueb) {
+      valuea = a->x;
+      valueb = b->x;
+    }
 
-        if (valuea == valueb) {
-          valuea = a.get()->dx;
-          valueb = b.get()->dx;
-        }
+    if (valuea == valueb) {
+      valuea = a->dx;
+      valueb = b->dx;
+    }
 
-        return valuea < valueb;
-      });
+    return valuea < valueb;
+  });
   size_t count = edges.size();
 
   for (size_t i = 1; i < count; i++) {
-    edges[i - 1]->next = edges[i].get();
-    edges[i]->prev = edges[i - 1].get();
+    edges[i - 1]->next = edges[i];
+    edges[i]->prev = edges[i - 1];
   }
 }
 
-static void ProcessEdges(std::vector<std::unique_ptr<SWEdge>>& edges,
-                         SWEdge& head, SWEdge& tail) {
+static void ProcessEdges(std::vector<SWEdge*>& edges, SWEdge& head,
+                         SWEdge& tail) {
   SortEdges(edges);
-  SWEdge* first = edges[0].get();
-  SWEdge* last = edges.back().get();
+  SWEdge* first = edges[0];
+  SWEdge* last = edges.back();
 
   head.prev = nullptr;
   head.next = first;
@@ -588,60 +586,83 @@ static void ProcessEdges(std::vector<std::unique_ptr<SWEdge>>& edges,
   last->next = &tail;
 }
 
-void SWRaster::RastePath(Path const& path, Matrix const& transform,
-                         const Rect& clip_bounds) {
-  SKITY_TRACE_EVENT(SWRaster_RastePath);
+void SWRaster::RasterPathImpl(Path const& path, Matrix const& transform,
+                              const Rect& clip_bounds,
+                              const CoverageRowBuffer::RowSink* sink,
+                              bool use_simd) {
+  if (path.IsEmpty()) {
+    bounds_.SetEmpty();
+    return;
+  }
 
-  Paint paint;
-  Stroke stroke(paint);
-  Path quad;
-  stroke.QuadPath(path, &quad);
-  Path transformed_path = quad.CopyWithMatrix(Matrix(transform));
-  Rect scan_bounds = transformed_path.GetBounds();
+  SWEdgeBuilder builder;
+  Rect raw_bounds = Rect::MakeEmpty();
+  int count = builder.BuildEdges(path, transform, clip_bounds, &raw_bounds);
+  if (raw_bounds.IsEmpty()) {
+    bounds_.SetEmpty();
+    return;
+  }
   bounds_ = Rect::MakeLTRB(
-      std::floor(scan_bounds.Left()), std::floor(scan_bounds.Top()),
-      std::ceil(scan_bounds.Right()), std::ceil(scan_bounds.Bottom()));
+      std::floor(raw_bounds.Left()), std::floor(raw_bounds.Top()),
+      std::ceil(raw_bounds.Right()), std::ceil(raw_bounds.Bottom()));
 
+  Rect scan_bounds = raw_bounds;
   if (!scan_bounds.Intersect(clip_bounds)) {
     scan_bounds.SetEmpty();
   }
   scan_bounds = Rect::MakeLTRB(
       std::floor(scan_bounds.Left()), std::floor(scan_bounds.Top()),
       std::ceil(scan_bounds.Right()), std::ceil(scan_bounds.Bottom()));
-  if (scan_bounds.IsEmpty()) {
+  if (scan_bounds.IsEmpty() || count == 0) {
     return;
   }
 
-  SWEdgeBuilder builder;
-  int count = builder.BuildEdges(transformed_path, scan_bounds);
   auto& edges = builder.GetEdges();
-  if (count == 0) {
-    return;
-  }
   SWEdge head;
   SWEdge tail;
   ProcessEdges(edges, head, tail);
 
-  int start_y;
-  int stop_y;
-  SWFixed left_bound;
-  SWFixed right_bound;
   CoverageRowBuffer coverage_buffer(static_cast<int>(scan_bounds.Left()),
                                     static_cast<int>(scan_bounds.Width()),
-                                    static_cast<int>(scan_bounds.Top()));
+                                    static_cast<int>(scan_bounds.Top()), sink,
+                                    use_simd);
 
   // It makes more sense to start scanning from scan_bounds.Top(), but currently
   // WalkEdges does not support it. If we start from scan_bounds.Top(), the
   // order of edges needs to be rearranged, and the logic of updating quad
   // also needs to be modified.
-  start_y = bounds_.Top();
-  stop_y = scan_bounds.Bottom();
-  left_bound = static_cast<uint32_t>(scan_bounds.Left()) << 16;
-  right_bound = static_cast<uint32_t>(scan_bounds.Right()) << 16;
+  const int start_y = static_cast<int>(bounds_.Top());
+  const int stop_y = static_cast<int>(scan_bounds.Bottom());
+  const SWFixed left_bound =
+      static_cast<SWFixed>(static_cast<uint32_t>(scan_bounds.Left()) << 16);
+  const SWFixed right_bound =
+      static_cast<SWFixed>(static_cast<uint32_t>(scan_bounds.Right()) << 16);
 
   WalkEdges(&head, &tail, path.GetFillType(), &coverage_buffer, start_y, stop_y,
             left_bound, right_bound);
-  spans_ = coverage_buffer.TakeSpans();
+  if (sink != nullptr) {
+    coverage_buffer.Finish();
+  } else {
+    spans_ = coverage_buffer.TakeSpans();
+  }
+}
+
+void SWRaster::RastePath(Path const& path, Matrix const& transform,
+                         const Rect& clip_bounds) {
+  SKITY_TRACE_EVENT(SWRaster_RastePath);
+  bool use_simd = false;
+#ifdef SKITY_SW_ACCEL
+  use_simd = SWContext::Get()->AccelEnabled() && sw_accel::Available();
+#endif
+  RasterPathImpl(path, transform, clip_bounds, nullptr, use_simd);
+}
+
+void SWRaster::RasterPathDirect(Path const& path, Matrix const& transform,
+                                const Rect& clip_bounds,
+                                const CoverageRowBuffer::RowSink& sink,
+                                bool use_simd) {
+  SKITY_TRACE_EVENT(SWRaster_RastePath);
+  RasterPathImpl(path, transform, clip_bounds, &sink, use_simd);
 }
 
 }  // namespace skity

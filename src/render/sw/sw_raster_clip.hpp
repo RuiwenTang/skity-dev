@@ -54,18 +54,30 @@ RasterClip DifferenceClip(const RasterClip& cur, const RasterClip& sub);
 
 // Intersects fill spans with the resolved clip, producing the final blended
 // spans (coverage multiplied at clip edges, spans split where the clip
-// coverage changes). Both inputs are row-sorted. When the clip is opaque the
-// spans pass through unchanged (bounds were already applied by the
-// rasterizer).
+// coverage changes). Both inputs are row-sorted.
+std::vector<Span> ClipSpans(const RasterClip& clip, const Span* spans,
+                            size_t count);
 std::vector<Span> ClipSpans(const RasterClip& clip,
                             std::vector<Span> const& spans);
+
+// Returns true when `clip` is an opaque bounds clip that fully contains every
+// span in `[spans, spans + count)`, so the caller can skip ClipSpans without
+// copying.
+bool OpaqueClipCoversSpans(const RasterClip& clip, const Span* spans,
+                           size_t count);
 
 // Stages one row of the clip into a dense coverage buffer covering
 // [x0, x1): staged[i] is the clip coverage of device pixel x0 + i. The
 // buffer must hold x1 - x0 bytes. Used by blitters that consume dense mask
-// rows (the glyph mask blit) so the storage tier stays opaque to them.
+// rows (the glyph mask blit and row-direct shape blitter) so the storage tier
+// stays opaque to them.
 void StageClipRow(const RasterClip& clip, int32_t y, int32_t x0, int32_t x1,
                   uint8_t* staged);
+
+// Same as StageClipRow, reusing a monotonic cursor into `clip.runs` across
+// ascending `y` rows (caller initializes `*cursor = 0`).
+void StageClipRow(const RasterClip& clip, int32_t y, int32_t x0, int32_t x1,
+                  uint8_t* staged, size_t* cursor);
 
 }  // namespace skity
 

@@ -28,13 +28,22 @@ class SWRaster {
   void SetEvenOdd(bool even_odd) { even_odd_ = even_odd; }
   void RastePath(Path const& path, Matrix const& transform,
                  const Rect& clip_bounds = kCullRect);
+  // Streams each completed scanline directly into `sink` without materializing
+  // `spans_`.
+  void RasterPathDirect(Path const& path, Matrix const& transform,
+                        const Rect& clip_bounds,
+                        const CoverageRowBuffer::RowSink& sink, bool use_simd);
 
   std::vector<Span> const& CurrentSpans() const { return spans_; }
 
   Rect GetBounds() const { return bounds_; }
 
  private:
-  bool even_odd_;
+  void RasterPathImpl(Path const& path, Matrix const& transform,
+                      const Rect& clip_bounds,
+                      const CoverageRowBuffer::RowSink* sink, bool use_simd);
+
+  bool even_odd_ = false;
   std::vector<Span> spans_;
   Rect bounds_;
 };

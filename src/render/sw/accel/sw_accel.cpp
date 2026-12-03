@@ -104,6 +104,10 @@ HWY_EXPORT(MaskRunSrcKernel);
 HWY_EXPORT(MaskRunSrcOverKernel);
 HWY_EXPORT(StackBlurHorizontalKernel);
 HWY_EXPORT(StackBlurVerticalKernel);
+HWY_EXPORT(MulAlphaRowKernel);
+HWY_EXPORT(AddCoverageRunKernel);
+HWY_EXPORT(AddCoverageAlphasKernel);
+HWY_EXPORT(ClampCoverageRowKernel);
 
 namespace {
 
@@ -767,6 +771,7 @@ bool g_available = false;
 bool ValidateGradients();
 bool ValidateGradientModes();
 bool ValidateStackBlur();
+bool ValidateCoverageOps();
 
 void ValidateOnce() {
   // Same deterministic pattern shape as the unit tests: rows longer than a
@@ -937,7 +942,8 @@ void ValidateOnce() {
   // stage's `return false` keeps g_available false, so the renderer falls
   // back to the scalar path for the whole process.
   if (!ValidateGradients() || !ValidateImages() || !ValidateMasks() ||
-      !ValidateGradientModes() || !ValidateStackBlur()) {
+      !ValidateGradientModes() || !ValidateStackBlur() ||
+      !ValidateCoverageOps()) {
     return;
   }
   g_available = true;
@@ -1356,6 +1362,63 @@ bool ValidateStackBlur() {
   return true;
 }
 
+bool ValidateCoverageOps() {
+  // Cover full vector + half vector + scalar tail on 128/256/512-bit targets.
+  constexpr size_t kN = 73;
+  uint8_t a[kN];
+  uint8_t b[kN];
+  uint8_t mul_out[kN];
+  uint16_t acc_run[kN];
+  uint16_t acc_alphas[kN];
+  uint16_t clamp_in[kN];
+  uint8_t clamp_out[kN];
+  for (size_t i = 0; i < kN; i++) {
+    a[i] = static_cast<uint8_t>((i * 37 + 11) & 0xff);
+    b[i] = static_cast<uint8_t>((i * 53 + 251) & 0xff);
+    if (i == 0) {
+      a[i] = 0;
+      b[i] = 255;
+    } else if (i == 1) {
+      a[i] = 255;
+      b[i] = 255;
+    } else if (i == 2) {
+      a[i] = 128;
+      b[i] = 128;
+    }
+    mul_out[i] = a[i];
+    acc_run[i] = static_cast<uint16_t>(i * 7);
+    acc_alphas[i] = static_cast<uint16_t>(i * 5);
+    clamp_in[i] = static_cast<uint16_t>(i == 0   ? 0
+                                        : i == 1 ? 254
+                                        : i == 2 ? 255
+                                        : i == 3 ? 256
+                                        : i == 4 ? 65535
+                                                 : (i * 19) % 400);
+  }
+  HWY_DYNAMIC_DISPATCH(MulAlphaRowKernel)(mul_out, b, kN);
+  HWY_DYNAMIC_DISPATCH(AddCoverageRunKernel)(acc_run, kN, 64);
+  HWY_DYNAMIC_DISPATCH(AddCoverageAlphasKernel)(acc_alphas, a, kN);
+  HWY_DYNAMIC_DISPATCH(ClampCoverageRowKernel)(clamp_in, clamp_out, kN);
+
+  for (size_t i = 0; i < kN; i++) {
+    if (mul_out[i] != static_cast<uint8_t>(MulDiv255Round(a[i], b[i]))) {
+      return false;
+    }
+    if (acc_run[i] != static_cast<uint16_t>(i * 7 + 64)) {
+      return false;
+    }
+    if (acc_alphas[i] != static_cast<uint16_t>(i * 5 + a[i])) {
+      return false;
+    }
+    const uint8_t expect_clamp =
+        clamp_in[i] >= 255 ? 255 : static_cast<uint8_t>(clamp_in[i]);
+    if (clamp_out[i] != expect_clamp) {
+      return false;
+    }
+  }
+  return true;
+}
+
 constexpr int32_t kStagedChunk = 512;
 constexpr int32_t kMaxExactBlitCoord = 16384;
 
@@ -1603,6 +1666,230 @@ bool FillSolidSpans(BlendMode mode, uint32_t src_pm, uint8_t* dst_base,
     }
   }
   return true;
+}
+
+bool FillSolidRect(BlendMode mode, uint32_t src_pm, uint8_t* dst_base,
+                   size_t row_bytes, int32_t dst_width, int32_t dst_height,
+                   int32_t x, int32_t y, int32_t width, int32_t height) {
+  if (!Available()) {
+    return false;
+  }
+  if (mode == BlendMode::kDst) {
+    return true;
+  }
+  RunKernelFn kernel = SelectRunKernel(mode);
+  if (kernel == nullptr) {
+    return false;
+  }
+  const int32_t x0 = std::max(x, 0);
+  const int32_t y0 = std::max(y, 0);
+  const int32_t x1 = std::min(x + width, dst_width);
+  const int32_t y1 = std::min(y + height, dst_height);
+  if (x0 >= x1 || y0 >= y1) {
+    return true;
+  }
+  const size_t len = static_cast<size_t>(x1 - x0);
+  uint8_t* row = dst_base + static_cast<size_t>(y0) * row_bytes +
+                 static_cast<size_t>(x0) * 4;
+  // Short opaque fills (e.g. many small rects): avoid per-row indirect call
+  // overhead into the SIMD run kernel when the row is narrower than a few
+  // vectors.
+  if (len <= 16 && (mode == BlendMode::kSrc ||
+                    (mode == BlendMode::kSrcOver && (src_pm >> 24) == 255u))) {
+    const uint32_t word = PMColorSwapRB(src_pm);
+    for (int32_t r = y0; r < y1; r++) {
+      uint32_t* dst32 = reinterpret_cast<uint32_t*>(row);
+      for (size_t i = 0; i < len; i++) {
+        dst32[i] = word;
+      }
+      row += row_bytes;
+    }
+    return true;
+  }
+  for (int32_t r = y0; r < y1; r++) {
+    kernel(row, len, src_pm);
+    row += row_bytes;
+  }
+  return true;
+}
+
+bool InitSolidBlitter(BlendMode mode, uint32_t src_pm, uint8_t* dst_base,
+                      size_t row_bytes, int32_t dst_width, int32_t dst_height,
+                      SolidBlitter* out) {
+  if (out == nullptr || dst_base == nullptr || !Available()) {
+    return false;
+  }
+  out->dst_base = dst_base;
+  out->row_bytes = row_bytes;
+  out->dst_width = dst_width;
+  out->dst_height = dst_height;
+  out->src_pm = src_pm;
+  out->mode = mode;
+  out->is_noop = (mode == BlendMode::kDst);
+  if (out->is_noop) {
+    out->run_kernel = nullptr;
+    out->src_over_cover = nullptr;
+    out->apply_cover = nullptr;
+    out->mask_kernel = nullptr;
+    out->apply_mask = nullptr;
+    out->needs_dst_copy = false;
+    return true;
+  }
+  out->run_kernel = SelectRunKernel(mode);
+  if (out->run_kernel == nullptr) {
+    return false;
+  }
+  out->src_over_cover =
+      mode == BlendMode::kSrcOver
+          ? static_cast<SolidBlitter::CoverFn>(
+                HWY_DYNAMIC_DISPATCH(SolidRunSrcOverCoverKernel))
+          : nullptr;
+  out->apply_cover = mode != BlendMode::kSrcOver
+                         ? static_cast<SolidBlitter::ApplyCoverFn>(
+                               HWY_DYNAMIC_DISPATCH(ApplyCoverRunKernel))
+                         : nullptr;
+  out->mask_kernel = SelectMaskKernel(mode);
+  out->apply_mask = out->mask_kernel == nullptr
+                        ? static_cast<SolidBlitter::ApplyMaskFn>(
+                              HWY_DYNAMIC_DISPATCH(ApplyMaskRunKernel))
+                        : nullptr;
+  out->needs_dst_copy = mode != BlendMode::kClear && mode != BlendMode::kSrc;
+  return true;
+}
+
+void BlitSolidSpan(const SolidBlitter& blitter, int32_t x, int32_t y,
+                   int32_t len, uint8_t cover) {
+  if (blitter.is_noop || cover == 0 || y < 0 || y >= blitter.dst_height ||
+      x >= blitter.dst_width || len <= 0) {
+    return;
+  }
+  if (x < 0) {
+    len += x;
+    x = 0;
+  }
+  if (x + len > blitter.dst_width) {
+    len = blitter.dst_width - x;
+  }
+  if (len <= 0) {
+    return;
+  }
+  uint8_t* dst = blitter.dst_base + static_cast<size_t>(y) * blitter.row_bytes +
+                 static_cast<size_t>(x) * 4;
+  if (cover == 255) {
+    blitter.run_kernel(dst, static_cast<size_t>(len), blitter.src_pm);
+  } else if (blitter.src_over_cover != nullptr) {
+    blitter.src_over_cover(dst, static_cast<size_t>(len), blitter.src_pm,
+                           static_cast<uint32_t>(cover));
+  } else if (len < 4) {
+    uint32_t* dst32 = reinterpret_cast<uint32_t*>(dst);
+    for (int32_t k = 0; k < len; k++) {
+      const uint32_t d_pm = PMColorSwapRB(dst32[k]);
+      dst32[k] = PMColorSwapRB(ApplyCoverage(
+          PorterDuffBlend(blitter.src_pm, d_pm, blitter.mode), d_pm, cover));
+    }
+  } else {
+    alignas(64) uint32_t blended[kStagedChunk];
+    for (int32_t off = 0; off < len; off += kStagedChunk) {
+      const size_t n = static_cast<size_t>(std::min(kStagedChunk, len - off));
+      uint8_t* dst_chunk = dst + static_cast<size_t>(off) * 4;
+      if (blitter.needs_dst_copy) {
+        memcpy(blended, dst_chunk, n * 4);
+      }
+      blitter.run_kernel(reinterpret_cast<uint8_t*>(blended), n,
+                         blitter.src_pm);
+      blitter.apply_cover(dst_chunk, reinterpret_cast<const uint8_t*>(blended),
+                          n, static_cast<uint32_t>(cover));
+    }
+  }
+}
+
+void BlitSolidMaskRow(const SolidBlitter& blitter, int32_t x, int32_t y,
+                      const uint8_t* mask, int32_t len) {
+  if (blitter.is_noop || mask == nullptr || y < 0 || y >= blitter.dst_height ||
+      x >= blitter.dst_width || len <= 0) {
+    return;
+  }
+  if (x < 0) {
+    mask -= x;
+    len += x;
+    x = 0;
+  }
+  if (x + len > blitter.dst_width) {
+    len = blitter.dst_width - x;
+  }
+  if (len <= 0) {
+    return;
+  }
+  uint8_t* dst = blitter.dst_base + static_cast<size_t>(y) * blitter.row_bytes +
+                 static_cast<size_t>(x) * 4;
+  if (blitter.mask_kernel != nullptr) {
+    blitter.mask_kernel(dst, mask, static_cast<size_t>(len), blitter.src_pm,
+                        255u);
+    return;
+  }
+  alignas(64) uint32_t blended[kStagedChunk];
+  for (int32_t off = 0; off < len; off += kStagedChunk) {
+    const size_t n = static_cast<size_t>(std::min(kStagedChunk, len - off));
+    uint8_t* dst_chunk = dst + static_cast<size_t>(off) * 4;
+    if (blitter.needs_dst_copy) {
+      memcpy(blended, dst_chunk, n * 4);
+    }
+    blitter.run_kernel(reinterpret_cast<uint8_t*>(blended), n, blitter.src_pm);
+    blitter.apply_mask(dst_chunk, reinterpret_cast<const uint8_t*>(blended),
+                       mask + off, n);
+  }
+}
+
+void MulAlphaRow(uint8_t* dst, const uint8_t* src, size_t count) {
+  if (count == 0) {
+    return;
+  }
+  if (Available()) {
+    HWY_DYNAMIC_DISPATCH(MulAlphaRowKernel)(dst, src, count);
+    return;
+  }
+  for (size_t i = 0; i < count; i++) {
+    dst[i] = static_cast<uint8_t>(MulDiv255Round(dst[i], src[i]));
+  }
+}
+
+void AddCoverageRun(uint16_t* dst, size_t count, uint8_t alpha) {
+  if (count == 0) {
+    return;
+  }
+  if (Available()) {
+    HWY_DYNAMIC_DISPATCH(AddCoverageRunKernel)(dst, count, alpha);
+    return;
+  }
+  for (size_t i = 0; i < count; i++) {
+    dst[i] = static_cast<uint16_t>(dst[i] + alpha);
+  }
+}
+
+void AddCoverageAlphas(uint16_t* dst, const uint8_t* alphas, size_t count) {
+  if (count == 0) {
+    return;
+  }
+  if (Available()) {
+    HWY_DYNAMIC_DISPATCH(AddCoverageAlphasKernel)(dst, alphas, count);
+    return;
+  }
+  for (size_t i = 0; i < count; i++) {
+    dst[i] = static_cast<uint16_t>(dst[i] + alphas[i]);
+  }
+}
+
+void ClampCoverageRow(const uint16_t* src, uint8_t* dst, size_t count) {
+  if (count == 0) {
+    return;
+  }
+  if (Available()) {
+    HWY_DYNAMIC_DISPATCH(ClampCoverageRowKernel)(src, dst, count);
+    return;
+  }
+  for (size_t i = 0; i < count; i++) {
+    dst[i] = src[i] >= 255 ? 255 : static_cast<uint8_t>(src[i]);
+  }
 }
 
 bool BuildGradientLUT(const GradientParams& params, uint32_t* lut) {

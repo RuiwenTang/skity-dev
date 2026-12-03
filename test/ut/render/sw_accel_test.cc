@@ -2306,4 +2306,219 @@ TEST(SWAccel, StackBlurMatchesScalarReference) {
   }
 }
 
+TEST(SWAccel, CoverageOpsAndSolidBlitterMatchScalar) {
+  ASSERT_TRUE(skity::sw_accel::Validate());
+  uint32_t state = 0x71e29b41u;
+
+  for (size_t n : {size_t{0}, size_t{1}, size_t{7}, size_t{8}, size_t{15},
+                   size_t{16}, size_t{31}, size_t{32}, size_t{63}, size_t{64},
+                   size_t{73}, size_t{137}}) {
+    std::vector<uint8_t> a(n);
+    std::vector<uint8_t> b(n);
+    std::vector<uint8_t> mul_out(n);
+    std::vector<uint16_t> acc_run(n);
+    std::vector<uint16_t> acc_run_ref(n);
+    std::vector<uint16_t> acc_alphas(n);
+    std::vector<uint16_t> acc_alphas_ref(n);
+    std::vector<uint16_t> clamp_in(n);
+    std::vector<uint8_t> clamp_out(n);
+    for (size_t i = 0; i < n; i++) {
+      a[i] = static_cast<uint8_t>(NextRandom(state) & 0xff);
+      b[i] = static_cast<uint8_t>(NextRandom(state) & 0xff);
+      mul_out[i] = a[i];
+      acc_run[i] = acc_run_ref[i] =
+          static_cast<uint16_t>(NextRandom(state) % 400);
+      acc_alphas[i] = acc_alphas_ref[i] =
+          static_cast<uint16_t>(NextRandom(state) % 400);
+      clamp_in[i] = static_cast<uint16_t>(NextRandom(state) % 600);
+    }
+    const uint8_t run_alpha =
+        static_cast<uint8_t>(1 + (NextRandom(state) % 255));
+    skity::sw_accel::MulAlphaRow(mul_out.data(), b.data(), n);
+    skity::sw_accel::AddCoverageRun(acc_run.data(), n, run_alpha);
+    skity::sw_accel::AddCoverageAlphas(acc_alphas.data(), a.data(), n);
+    skity::sw_accel::ClampCoverageRow(clamp_in.data(), clamp_out.data(), n);
+    for (size_t i = 0; i < n; i++) {
+      EXPECT_EQ(mul_out[i],
+                static_cast<uint8_t>(skity::MulDiv255Round(a[i], b[i])))
+          << "n=" << n << " i=" << i;
+      EXPECT_EQ(acc_run[i], static_cast<uint16_t>(acc_run_ref[i] + run_alpha))
+          << "n=" << n << " i=" << i;
+      EXPECT_EQ(acc_alphas[i], static_cast<uint16_t>(acc_alphas_ref[i] + a[i]))
+          << "n=" << n << " i=" << i;
+      EXPECT_EQ(clamp_out[i],
+                clamp_in[i] >= 255 ? 255 : static_cast<uint8_t>(clamp_in[i]))
+          << "n=" << n << " i=" << i;
+    }
+  }
+
+  // FillSolidRect and SolidBlitter (span + mask row) across every BlendMode.
+  constexpr int32_t kW = 53;
+  constexpr int32_t kH = 11;
+  std::vector<uint32_t> base_px(static_cast<size_t>(kW) * kH);
+  for (uint32_t& px : base_px) {
+    const uint8_t a = static_cast<uint8_t>(NextRandom(state) & 0xff);
+    const uint8_t r = static_cast<uint8_t>(NextRandom(state) % (a + 1));
+    const uint8_t g = static_cast<uint8_t>(NextRandom(state) % (a + 1));
+    const uint8_t b = static_cast<uint8_t>(NextRandom(state) % (a + 1));
+    px = skity::PMColorSwapRB(skity::ColorSetARGB(a, r, g, b));
+  }
+  std::vector<uint8_t> mask_row(kW);
+  for (int32_t i = 0; i < kW; i++) {
+    mask_row[i] = static_cast<uint8_t>(NextRandom(state) & 0xff);
+  }
+  const uint32_t src_pm = skity::ColorSetARGB(190, 140, 75, 180);
+
+  for (int m = 0; m <= static_cast<int>(skity::BlendMode::kLastMode); m++) {
+    const auto mode = static_cast<skity::BlendMode>(m);
+    std::vector<uint32_t> rect_dst = base_px;
+    std::vector<uint32_t> rect_ref = base_px;
+    ASSERT_TRUE(skity::sw_accel::FillSolidRect(
+        mode, src_pm, reinterpret_cast<uint8_t*>(rect_dst.data()), kW * 4, kW,
+        kH, 3, 2, 41, 7));
+    for (int32_t y = 2; y < 9; y++) {
+      for (int32_t x = 3; x < 44; x++) {
+        uint32_t& d = rect_ref[static_cast<size_t>(y) * kW + x];
+        d = skity::PMColorSwapRB(
+            skity::PorterDuffBlend(src_pm, skity::PMColorSwapRB(d), mode));
+      }
+    }
+    ASSERT_EQ(rect_dst, rect_ref) << "FillSolidRect mode=" << m;
+
+    std::vector<uint32_t> blit_dst = base_px;
+    std::vector<uint32_t> blit_ref = base_px;
+    skity::sw_accel::SolidBlitter blitter;
+    ASSERT_TRUE(skity::sw_accel::InitSolidBlitter(
+        mode, src_pm, reinterpret_cast<uint8_t*>(blit_dst.data()), kW * 4, kW,
+        kH, &blitter));
+    skity::sw_accel::BlitSolidSpan(blitter, 5, 1, 33, 137);
+    skity::sw_accel::BlitSolidMaskRow(blitter, 2, 4, mask_row.data() + 2, 47);
+    for (int32_t x = 5; x < 38; x++) {
+      uint32_t& d = blit_ref[static_cast<size_t>(1) * kW + x];
+      const uint32_t d_pm = skity::PMColorSwapRB(d);
+      d = skity::PMColorSwapRB(skity::ApplyCoverage(
+          skity::PorterDuffBlend(src_pm, d_pm, mode), d_pm, 137));
+    }
+    for (int32_t x = 2; x < 49; x++) {
+      uint32_t& d = blit_ref[static_cast<size_t>(4) * kW + x];
+      const uint32_t d_pm = skity::PMColorSwapRB(d);
+      d = skity::PMColorSwapRB(skity::ApplyCoverage(
+          skity::PorterDuffBlend(src_pm, d_pm, mode), d_pm, mask_row[x]));
+    }
+    ASSERT_EQ(blit_dst, blit_ref) << "SolidBlitter mode=" << m;
+  }
+}
+
+TEST(SWAccel, RowDirectAndRectFastPathMatchLegacy) {
+  ASSERT_TRUE(skity::sw_accel::Validate());
+  constexpr uint32_t kW = 160;
+  constexpr uint32_t kH = 140;
+
+  auto render_scene = [&](bool accel_enabled, skity::Bitmap* out) {
+    const bool prev = skity::sw_accel::IsEnabled();
+    skity::sw_accel::SetEnabled(accel_enabled);
+    auto canvas = skity::Canvas::MakeSoftwareCanvas(out);
+    ASSERT_TRUE(canvas);
+
+    // DrawPaint (integer full-surface fast path).
+    skity::Paint bg;
+    bg.SetColor(skity::ColorSetARGB(255, 240, 244, 248));
+    canvas->DrawPaint(bg);
+
+    // Integer-aligned and fractional DrawRects (solid, blend mode, color
+    // filter, negative scale).
+    skity::Paint rect_paint;
+    rect_paint.SetStyle(skity::Paint::kFill_Style);
+    rect_paint.SetColor(skity::ColorSetARGB(220, 40, 110, 220));
+    canvas->DrawRect(skity::Rect::MakeXYWH(8.f, 6.f, 44.f, 30.f), rect_paint);
+    canvas->DrawRect(skity::Rect::MakeXYWH(12.3f, 10.7f, 28.4f, 19.6f),
+                     rect_paint);
+
+    rect_paint.SetBlendMode(skity::BlendMode::kMultiply);
+    rect_paint.SetColorFilter(skity::ColorFilters::Blend(
+        skity::ColorSetARGB(180, 210, 90, 40), skity::BlendMode::kSrcATop));
+    canvas->Save();
+    canvas->Translate(110.f, 40.f);
+    canvas->Scale(-1.f, 1.f);
+    canvas->DrawRect(skity::Rect::MakeXYWH(0.f, 0.f, 36.f, 24.f), rect_paint);
+    canvas->Restore();
+
+    // Self-intersecting EvenOdd star + curves (row-direct solid + AA mask).
+    skity::Path star;
+    star.SetFillType(skity::Path::PathFillType::kEvenOdd);
+    star.MoveTo(70.f, 12.f);
+    star.LineTo(32.f, 118.f);
+    star.LineTo(118.f, 46.f);
+    star.LineTo(22.f, 46.f);
+    star.LineTo(108.f, 118.f);
+    star.Close();
+    skity::Paint star_paint;
+    star_paint.SetStyle(skity::Paint::kFill_Style);
+    star_paint.SetAntiAlias(true);
+    star_paint.SetColor(skity::ColorSetARGB(140, 220, 45, 65));
+    canvas->DrawPath(star, star_paint);
+
+    // Cubic & conic curves with stroke under an opaque rect clip.
+    canvas->Save();
+    canvas->ClipRect(skity::Rect::MakeXYWH(20.f, 20.f, 120.f, 100.f));
+    skity::Path curve;
+    curve.MoveTo(15.f, 90.f);
+    curve.CubicTo(40.f, 10.f, 110.f, 130.f, 145.f, 50.f);
+    curve.ConicTo(130.f, 120.f, 15.f, 90.f, 0.7071f);
+    curve.Close();
+    skity::Paint curve_paint;
+    curve_paint.SetStyle(skity::Paint::kStrokeAndFill_Style);
+    curve_paint.SetStrokeWidth(3.5f);
+    curve_paint.SetAntiAlias(true);
+    curve_paint.SetFillColor(0.2f, 0.7f, 0.4f, 0.65f);
+    curve_paint.SetStrokeColor(0.9f, 0.6f, 0.1f, 0.85f);
+    canvas->DrawPath(curve, curve_paint);
+    canvas->Restore();
+
+    // Run-encoded circular path clip + shapes + clipped text (exercises
+    // DirectSolidEmit*Clipped and BlendGlyphMaskWindow MulAlphaRow SIMD).
+    canvas->Save();
+    skity::Path clip_circle;
+    clip_circle.AddCircle(80.f, 70.f, 48.f);
+    canvas->ClipPath(clip_circle);
+
+    skity::Paint clipped_paint;
+    clipped_paint.SetAntiAlias(true);
+    clipped_paint.SetColor(skity::ColorSetARGB(170, 90, 40, 200));
+    clipped_paint.SetBlendMode(skity::BlendMode::kScreen);
+    canvas->DrawRect(skity::Rect::MakeXYWH(30.f, 30.f, 100.f, 80.f),
+                     clipped_paint);
+    canvas->DrawCircle(90.f, 75.f, 35.f, clipped_paint);
+
+    if (auto typeface = skity::Typeface::GetDefaultTypeface()) {
+      skity::Paint text_paint;
+      text_paint.SetTypeface(typeface);
+      text_paint.SetTextSize(26.f);
+      text_paint.SetAntiAlias(true);
+      text_paint.SetColor(skity::ColorSetARGB(230, 15, 25, 45));
+      auto blob =
+          skity::TextBlobBuilder().BuildTextBlob("Skity 01", text_paint);
+      if (blob) {
+        canvas->DrawTextBlob(blob.get(), 32.f, 82.f, text_paint);
+      }
+    }
+    canvas->Restore();
+
+    skity::sw_accel::SetEnabled(prev);
+  };
+
+  skity::Bitmap legacy(kW, kH, skity::AlphaType::kPremul_AlphaType);
+  skity::Bitmap accel(kW, kH, skity::AlphaType::kPremul_AlphaType);
+  render_scene(false, &legacy);
+  render_scene(true, &accel);
+
+  const uint8_t* lp = legacy.GetPixelAddr();
+  const uint8_t* ap = accel.GetPixelAddr();
+  const size_t bytes = static_cast<size_t>(kW) * kH * 4;
+  for (size_t i = 0; i < bytes; i++) {
+    ASSERT_EQ(lp[i], ap[i]) << "mismatch at byte " << i << " (pixel " << (i / 4)
+                            << ", channel " << (i % 4) << ")";
+  }
+}
+
 #endif  // SKITY_SW_ACCEL

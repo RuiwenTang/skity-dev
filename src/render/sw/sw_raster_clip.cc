@@ -172,69 +172,136 @@ RasterClip DifferenceClip(const RasterClip& cur, const RasterClip& sub) {
   return out;
 }
 
-std::vector<Span> ClipSpans(const RasterClip& clip,
-                            std::vector<Span> const& spans) {
+bool OpaqueClipCoversSpans(const RasterClip& clip, const Span* spans,
+                           size_t count) {
+  if (!clip.opaque || clip.IsEmpty()) {
+    return false;
+  }
+  const int32_t left = static_cast<int32_t>(clip.bounds.Left());
+  const int32_t right = static_cast<int32_t>(clip.bounds.Right());
+  const int32_t top = static_cast<int32_t>(clip.bounds.Top());
+  const int32_t bottom = static_cast<int32_t>(clip.bounds.Bottom());
+  for (size_t i = 0; i < count; i++) {
+    const Span& s = spans[i];
+    if (s.y < top || s.y >= bottom || s.x < left || s.x + s.len > right) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::vector<Span> ClipSpans(const RasterClip& clip, const Span* spans,
+                            size_t count) {
   // An empty clip draws nothing (an opaque clip with empty bounds reaches
   // here - the raster window alone does not express it).
-  if (clip.IsEmpty()) {
+  if (clip.IsEmpty() || count == 0) {
     return {};
   }
   // The opaque tier is bounds-only: keep the spans inside the bounds with
-  // their coverage untouched. (The rasterizer usually already bounded them
-  // via GetScanClipBounds; this makes the function standalone-correct.)
-  if (clip.opaque || spans.empty()) {
+  // their coverage untouched.
+  if (clip.opaque) {
     std::vector<Span> out;
-    if (clip.opaque) {
-      out.reserve(spans.size());
-      const int32_t left = static_cast<int32_t>(clip.bounds.Left());
-      const int32_t right = static_cast<int32_t>(clip.bounds.Right());
-      const int32_t top = static_cast<int32_t>(clip.bounds.Top());
-      const int32_t bottom = static_cast<int32_t>(clip.bounds.Bottom());
-      for (const Span& span : spans) {
-        if (span.y < top || span.y >= bottom) {
-          continue;
-        }
-        const int32_t x0 = std::max(span.x, left);
-        const int32_t x1 = std::min(span.x + span.len, right);
-        if (x0 < x1) {
-          out.push_back(Span{x0, span.y, x1 - x0, span.cover});
+    out.reserve(count);
+    const int32_t left = static_cast<int32_t>(clip.bounds.Left());
+    const int32_t right = static_cast<int32_t>(clip.bounds.Right());
+    const int32_t top = static_cast<int32_t>(clip.bounds.Top());
+    const int32_t bottom = static_cast<int32_t>(clip.bounds.Bottom());
+    for (size_t i = 0; i < count; i++) {
+      const Span& span = spans[i];
+      if (span.y < top || span.y >= bottom) {
+        continue;
+      }
+      const int32_t x0 = std::max(span.x, left);
+      const int32_t x1 = std::min(span.x + span.len, right);
+      if (x0 < x1) {
+        out.push_back(Span{x0, span.y, x1 - x0, span.cover});
+      }
+    }
+    return out;
+  }
+
+  std::vector<Span> out;
+  out.reserve(count);
+  const Span* runs = clip.runs.data();
+  const size_t nruns = clip.runs.size();
+  if (nruns == 0) {
+    return out;
+  }
+
+  // Two-pointer merge over row-sorted fill spans and row-sorted clip runs.
+  // One initial binary search positions the clip cursor at spans[0].y; every
+  // subsequent row advances monotonically with zero temporary row copies.
+  size_t clip_row_begin = static_cast<size_t>(
+      std::lower_bound(runs, runs + nruns, spans[0].y,
+                       [](const Span& s, int32_t y) { return s.y < y; }) -
+      runs);
+  size_t clip_row_end = clip_row_begin;
+  size_t clip_x_idx = clip_row_begin;
+  int32_t cursor_row = std::numeric_limits<int32_t>::min();
+
+  for (size_t i = 0; i < count; i++) {
+    const Span& span = spans[i];
+    if (span.y != cursor_row) {
+      if (span.y < cursor_row) {
+        // Defensive fallback for out-of-order rows.
+        clip_row_begin = static_cast<size_t>(
+            std::lower_bound(runs, runs + nruns, span.y,
+                             [](const Span& s, int32_t y) { return s.y < y; }) -
+            runs);
+      } else {
+        clip_row_begin = clip_row_end;
+        while (clip_row_begin < nruns && runs[clip_row_begin].y < span.y) {
+          ++clip_row_begin;
         }
       }
-      return out;
-    }
-    return spans;
-  }
-  std::vector<Span> out;
-  out.reserve(spans.size());
-  std::vector<Span> clip_row;
-  int32_t cursor_row = std::numeric_limits<int32_t>::min();
-  for (const Span& span : spans) {
-    if (span.y != cursor_row) {
       cursor_row = span.y;
-      FetchRow(clip, cursor_row, clip_row);
+      clip_row_end = clip_row_begin;
+      while (clip_row_end < nruns && runs[clip_row_end].y == cursor_row) {
+        ++clip_row_end;
+      }
+      clip_x_idx = clip_row_begin;
     }
-    if (clip_row.empty()) {
+    if (clip_row_begin == clip_row_end) {
       continue;
     }
-    // Fill spans of one row ascend and the clip segments ascend; intersect
-    // each fill span with every overlapping clip segment, multiplying the
-    // coverages and splitting where the clip coverage changes.
-    for (const Span& clip_run : clip_row) {
+
+    const int32_t span_end = span.x + span.len;
+    // Defensive reset if x moved backwards within the same row.
+    if (clip_x_idx > clip_row_begin &&
+        runs[clip_x_idx - 1].x + runs[clip_x_idx - 1].len > span.x) {
+      clip_x_idx = clip_row_begin;
+    }
+    while (clip_x_idx < clip_row_end &&
+           runs[clip_x_idx].x + runs[clip_x_idx].len <= span.x) {
+      ++clip_x_idx;
+    }
+    size_t j = clip_x_idx;
+    while (j < clip_row_end && runs[j].x < span_end) {
+      const Span& clip_run = runs[j];
       const int32_t x0 = std::max(clip_run.x, span.x);
-      const int32_t x1 = std::min(clip_run.x + clip_run.len, span.x + span.len);
+      const int32_t x1 = std::min(clip_run.x + clip_run.len, span_end);
       if (x0 < x1) {
         const int32_t cover = MulDiv255Round(span.cover, clip_run.cover);
         if (cover > 0) {
           out.push_back(Span{x0, span.y, x1 - x0, cover});
         }
       }
+      if (clip_run.x + clip_run.len <= span_end) {
+        clip_x_idx = j + 1;
+      }
+      ++j;
     }
   }
   return out;
 }
 
+std::vector<Span> ClipSpans(const RasterClip& clip,
+                            std::vector<Span> const& spans) {
+  return ClipSpans(clip, spans.data(), spans.size());
+}
+
 void StageClipRow(const RasterClip& clip, int32_t y, int32_t x0, int32_t x1,
-                  uint8_t* staged) {
+                  uint8_t* staged, size_t* cursor) {
   std::memset(staged, 0, static_cast<size_t>(x1 - x0));
   if (y < clip.bounds.Top() || y >= clip.bounds.Bottom()) {
     return;
@@ -247,19 +314,39 @@ void StageClipRow(const RasterClip& clip, int32_t y, int32_t x0, int32_t x1,
     }
     return;
   }
-  auto it = std::lower_bound(
-      clip.runs.begin(), clip.runs.end(), y,
-      [](const Span& s, int32_t value) { return s.y < value; });
-  while (it != clip.runs.end() && it->y == y) {
-    const int32_t s = std::max(x0, it->x);
-    const int32_t e = std::min(x1, it->x + it->len);
+  const Span* runs = clip.runs.data();
+  const size_t nruns = clip.runs.size();
+  size_t idx = cursor != nullptr ? *cursor : 0;
+  if (idx == 0 || idx >= nruns || runs[idx].y > y) {
+    idx =
+        static_cast<size_t>(std::lower_bound(runs, runs + nruns, y,
+                                             [](const Span& s, int32_t value) {
+                                               return s.y < value;
+                                             }) -
+                            runs);
+  } else {
+    while (idx < nruns && runs[idx].y < y) {
+      ++idx;
+    }
+  }
+  while (idx < nruns && runs[idx].y == y) {
+    const int32_t s = std::max(x0, runs[idx].x);
+    const int32_t e = std::min(x1, runs[idx].x + runs[idx].len);
     if (s < e) {
       // A run has constant coverage.
-      std::memset(staged + (s - x0), static_cast<uint8_t>(it->cover),
+      std::memset(staged + (s - x0), static_cast<uint8_t>(runs[idx].cover),
                   static_cast<size_t>(e - s));
     }
-    ++it;
+    ++idx;
   }
+  if (cursor != nullptr) {
+    *cursor = idx;
+  }
+}
+
+void StageClipRow(const RasterClip& clip, int32_t y, int32_t x0, int32_t x1,
+                  uint8_t* staged) {
+  StageClipRow(clip, y, x0, x1, staged, nullptr);
 }
 
 }  // namespace skity

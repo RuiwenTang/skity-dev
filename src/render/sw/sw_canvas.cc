@@ -85,20 +85,8 @@ std::shared_ptr<ColorFilter> ResolveColorFilterForTarget(
 }  // namespace
 
 #ifdef SKITY_SW_ACCEL
-// Fast path: constant-color fills (no shader; optional color filter folded
-// once into src_pm) on premul RGBA8888 targets go straight to the SIMD
-// kernels; falls back to the legacy brush when anything is unsupported.
-static bool TryAccelerateSolidFill(std::vector<Span> const& spans,
-                                   const Paint& paint, bool stroke,
-                                   Bitmap* bitmap, const SWContext* context) {
-  if (!context->AccelEnabled() || spans.empty() || paint.GetShader() ||
-      !sw_accel::SupportsSolidMode(paint.GetBlendMode()) ||
-      bitmap->GetAlphaType() != AlphaType::kPremul_AlphaType ||
-      bitmap->GetColorType() != ColorType::kRGBA) {
-    return false;
-  }
-  // Resolve the fill/stroke color and optional color filter exactly like
-  // MakeBrushDescriptor's solid branch.
+static uint32_t ResolveSolidPMColor(const Paint& paint, bool stroke,
+                                    Bitmap* bitmap) {
   const auto& bitmap_space = bitmap->GetPixmap()->GetColorSpace();
   Color4f color = stroke ? paint.GetStrokeColor(bitmap_space)
                          : paint.GetFillColor(bitmap_space);
@@ -107,10 +95,200 @@ static bool TryAccelerateSolidFill(std::vector<Span> const& spans,
           ResolveColorFilterForTarget(paint.GetColorFilter(), bitmap_space)) {
     src_pm = filter->FilterColor(src_pm);
   }
+  return src_pm;
+}
+
+// Fast path: constant-color fills (no shader; optional color filter folded
+// once into src_pm) on premul RGBA8888 targets go straight to the SIMD
+// kernels; falls back to the legacy brush when anything is unsupported.
+static bool TryAccelerateSolidFill(const Span* spans, size_t span_count,
+                                   const Paint& paint, bool stroke,
+                                   Bitmap* bitmap, const SWContext* context) {
+  if (!context->AccelEnabled() || span_count == 0 || paint.GetShader() ||
+      !sw_accel::SupportsSolidMode(paint.GetBlendMode()) ||
+      bitmap->GetAlphaType() != AlphaType::kPremul_AlphaType ||
+      bitmap->GetColorType() != ColorType::kRGBA) {
+    return false;
+  }
+  const uint32_t src_pm = ResolveSolidPMColor(paint, stroke, bitmap);
   return sw_accel::FillSolidSpans(
       paint.GetBlendMode(), src_pm, bitmap->GetPixelAddr(), bitmap->RowBytes(),
       static_cast<int32_t>(bitmap->Width()),
-      static_cast<int32_t>(bitmap->Height()), spans.data(), spans.size());
+      static_cast<int32_t>(bitmap->Height()), spans, span_count);
+}
+
+struct DirectSolidSinkCtx {
+  sw_accel::SolidBlitter blitter;
+  const RasterClip* clip = nullptr;
+  int32_t clip_left = 0;
+  int32_t clip_top = 0;
+  int32_t clip_right = 0;
+  int32_t clip_bottom = 0;
+  bool has_opaque_clip = false;
+  int32_t clip_row_y = std::numeric_limits<int32_t>::min();
+  size_t clip_row_begin = 0;
+  size_t clip_row_end = 0;
+  static constexpr int32_t kInlineClipWidth = 1024;
+  uint8_t inline_clip[kInlineClipWidth];
+  std::vector<uint8_t> heap_clip;
+
+  uint8_t* ClipScratch(int32_t len) {
+    if (len <= kInlineClipWidth) {
+      return inline_clip;
+    }
+    if (heap_clip.size() < static_cast<size_t>(len)) {
+      heap_clip.resize(static_cast<size_t>(len));
+    }
+    return heap_clip.data();
+  }
+
+  void SeekClipRow(int32_t y) {
+    if (y == clip_row_y) {
+      return;
+    }
+    const Span* runs = clip->runs.data();
+    const size_t nruns = clip->runs.size();
+    if (y < clip_row_y || clip_row_y == std::numeric_limits<int32_t>::min()) {
+      clip_row_begin = static_cast<size_t>(
+          std::lower_bound(runs, runs + nruns, y,
+                           [](const Span& s, int32_t v) { return s.y < v; }) -
+          runs);
+    } else {
+      clip_row_begin = clip_row_end;
+      while (clip_row_begin < nruns && runs[clip_row_begin].y < y) {
+        ++clip_row_begin;
+      }
+    }
+    clip_row_end = clip_row_begin;
+    while (clip_row_end < nruns && runs[clip_row_end].y == y) {
+      ++clip_row_end;
+    }
+    clip_row_y = y;
+  }
+};
+
+static void DirectSolidEmitSpanUnclipped(void* raw_ctx, int32_t x, int32_t y,
+                                         int32_t len, uint8_t cover) {
+  auto* ctx = static_cast<DirectSolidSinkCtx*>(raw_ctx);
+  if (ctx->has_opaque_clip) {
+    if (y < ctx->clip_top || y >= ctx->clip_bottom) {
+      return;
+    }
+    const int32_t x0 = std::max(x, ctx->clip_left);
+    const int32_t x1 = std::min(x + len, ctx->clip_right);
+    if (x0 >= x1) {
+      return;
+    }
+    x = x0;
+    len = x1 - x0;
+  }
+  sw_accel::BlitSolidSpan(ctx->blitter, x, y, len, cover);
+}
+
+static void DirectSolidEmitAlphasUnclipped(void* raw_ctx, int32_t x, int32_t y,
+                                           const uint8_t* alphas, int32_t len) {
+  auto* ctx = static_cast<DirectSolidSinkCtx*>(raw_ctx);
+  if (ctx->has_opaque_clip) {
+    if (y < ctx->clip_top || y >= ctx->clip_bottom) {
+      return;
+    }
+    const int32_t x0 = std::max(x, ctx->clip_left);
+    const int32_t x1 = std::min(x + len, ctx->clip_right);
+    if (x0 >= x1) {
+      return;
+    }
+    alphas += (x0 - x);
+    x = x0;
+    len = x1 - x0;
+  }
+  sw_accel::BlitSolidMaskRow(ctx->blitter, x, y, alphas, len);
+}
+
+static void DirectSolidEmitSpanClipped(void* raw_ctx, int32_t x, int32_t y,
+                                       int32_t len, uint8_t cover) {
+  auto* ctx = static_cast<DirectSolidSinkCtx*>(raw_ctx);
+  if (cover == 0 || len <= 0) {
+    return;
+  }
+  ctx->SeekClipRow(y);
+  if (ctx->clip_row_begin == ctx->clip_row_end) {
+    return;
+  }
+  const Span* runs = ctx->clip->runs.data();
+  const int32_t span_end = x + len;
+  for (size_t i = ctx->clip_row_begin; i < ctx->clip_row_end; i++) {
+    const Span& cr = runs[i];
+    if (cr.x >= span_end) {
+      break;
+    }
+    const int32_t cr_end = cr.x + cr.len;
+    if (cr_end <= x) {
+      continue;
+    }
+    const int32_t x0 = std::max(x, cr.x);
+    const int32_t x1 = std::min(span_end, cr_end);
+    const uint8_t cr_cov = static_cast<uint8_t>(cr.cover);
+    const uint8_t combined =
+        cover == 255
+            ? cr_cov
+            : (cr_cov == 255
+                   ? cover
+                   : static_cast<uint8_t>(MulDiv255Round(cover, cr_cov)));
+    if (combined != 0) {
+      sw_accel::BlitSolidSpan(ctx->blitter, x0, y, x1 - x0, combined);
+    }
+  }
+}
+
+static void DirectSolidEmitAlphasClipped(void* raw_ctx, int32_t x, int32_t y,
+                                         const uint8_t* alphas, int32_t len) {
+  auto* ctx = static_cast<DirectSolidSinkCtx*>(raw_ctx);
+  if (len <= 0) {
+    return;
+  }
+  ctx->SeekClipRow(y);
+  if (ctx->clip_row_begin == ctx->clip_row_end) {
+    return;
+  }
+  const Span* runs = ctx->clip->runs.data();
+  const int32_t span_end = x + len;
+  // Fast check: if the entire alpha run falls inside one full-coverage clip
+  // run, blend the alphas directly without staging or multiplying.
+  for (size_t i = ctx->clip_row_begin; i < ctx->clip_row_end; i++) {
+    const Span& cr = runs[i];
+    if (cr.x > x) {
+      break;
+    }
+    if (cr.x + cr.len >= span_end) {
+      if (cr.cover == 255) {
+        sw_accel::BlitSolidMaskRow(ctx->blitter, x, y, alphas, len);
+        return;
+      }
+      break;
+    }
+  }
+
+  uint8_t* buf = ctx->ClipScratch(len);
+  std::memset(buf, 0, static_cast<size_t>(len));
+  bool any = false;
+  for (size_t i = ctx->clip_row_begin; i < ctx->clip_row_end; i++) {
+    const Span& cr = runs[i];
+    if (cr.x >= span_end) {
+      break;
+    }
+    const int32_t x0 = std::max(x, cr.x);
+    const int32_t x1 = std::min(span_end, cr.x + cr.len);
+    if (x0 < x1) {
+      std::memset(buf + (x0 - x), static_cast<uint8_t>(cr.cover),
+                  static_cast<size_t>(x1 - x0));
+      any = true;
+    }
+  }
+  if (!any) {
+    return;
+  }
+  sw_accel::MulAlphaRow(buf, alphas, static_cast<size_t>(len));
+  sw_accel::BlitSolidMaskRow(ctx->blitter, x, y, buf, len);
 }
 #endif
 
@@ -253,21 +431,25 @@ void SWCanvas::DoBrush(const SWRaster& raster, const Paint& paint,
   SKITY_TRACE_EVENT(SWCanvas_DoBrush);
 
   std::vector<Span> clipped;
-  std::vector<Span> const* spans = nullptr;
+  std::vector<Span> const* spans = &raster.CurrentSpans();
   if (const auto& clip = state_stack_.back().clip) {
-    // The resolved clip composes its antialiased coverage into the fill
-    // spans (multiplying at clip edges); the brush sees final coverages.
-    clipped = ClipSpans(*clip, raster.CurrentSpans());
-    if (clipped.empty()) {
+    if (clip->IsEmpty()) {
       return;
     }
-    spans = &clipped;
-  } else {
-    spans = &raster.CurrentSpans();
+    if (!OpaqueClipCoversSpans(*clip, spans->data(), spans->size())) {
+      // The resolved clip composes its antialiased coverage into the fill
+      // spans (multiplying at clip edges); the brush sees final coverages.
+      clipped = ClipSpans(*clip, spans->data(), spans->size());
+      if (clipped.empty()) {
+        return;
+      }
+      spans = &clipped;
+    }
   }
 
 #ifdef SKITY_SW_ACCEL
-  if (TryAccelerateSolidFill(*spans, paint, stroke, bitmap_, context_)) {
+  if (TryAccelerateSolidFill(spans->data(), spans->size(), paint, stroke,
+                             bitmap_, context_)) {
     return;
   }
 #endif
@@ -277,12 +459,89 @@ void SWCanvas::DoBrush(const SWRaster& raster, const Paint& paint,
   brush->Brush();
 }
 
-void SWCanvas::RasterAndBlend(Path const& path, Matrix const& transform,
-                              Rect const& clip_bounds, Paint const& paint,
-                              bool stroke) {
+bool SWCanvas::TryRasterAndBlendDirectSolid(Path const& path,
+                                            Matrix const& transform,
+                                            Rect const& clip_bounds,
+                                            Paint const& paint, bool stroke,
+                                            bool allow_parallel_defer) {
+#ifdef SKITY_SW_ACCEL
+  if (!context_->AccelEnabled() || paint.GetShader() ||
+      !sw_accel::SupportsSolidMode(paint.GetBlendMode()) ||
+      bitmap_->GetAlphaType() != AlphaType::kPremul_AlphaType ||
+      bitmap_->GetColorType() != ColorType::kRGBA) {
+    return false;
+  }
+  const auto& clip = CurrentState()->clip;
+  if (clip && clip->IsEmpty()) {
+    return true;
+  }
+  // SIMD solid fills run at ~0.08 ns/px; waking SWThreadPool (~70-95 us) only
+  // breaks even at large pixel counts (~627x627+). Smaller shapes and hollow
+  // strokes stay on the serial row-direct SIMD path.
+  constexpr double kMinAccelSolidParallelArea = 393216.0;
+  if (allow_parallel_defer && context_->ParallelEnabled() &&
+      context_->ThreadCount() > 1) {
+    Rect est_bounds;
+    transform.MapRect(&est_bounds, path.GetBounds());
+    if (est_bounds.Intersect(clip_bounds)) {
+      const double est_area = static_cast<double>(est_bounds.Width()) *
+                              static_cast<double>(est_bounds.Height());
+      const double parallel_floor =
+          std::max<double>(static_cast<double>(context_->MinParallelDrawArea()),
+                           kMinAccelSolidParallelArea);
+      if (est_area >= parallel_floor) {
+        return false;
+      }
+    }
+  }
+
+  const uint32_t src_pm = ResolveSolidPMColor(paint, stroke, bitmap_);
+  DirectSolidSinkCtx ctx;
+  if (!sw_accel::InitSolidBlitter(
+          paint.GetBlendMode(), src_pm, bitmap_->GetPixelAddr(),
+          bitmap_->RowBytes(), static_cast<int32_t>(bitmap_->Width()),
+          static_cast<int32_t>(bitmap_->Height()), &ctx.blitter)) {
+    return false;
+  }
+  if (ctx.blitter.is_noop) {
+    return true;
+  }
+
+  CoverageRowBuffer::RowSink sink;
+  sink.ctx = &ctx;
+  if (clip && clip->HasRuns()) {
+    ctx.clip = clip.get();
+    sink.emit_span = &DirectSolidEmitSpanClipped;
+    sink.emit_alphas = &DirectSolidEmitAlphasClipped;
+  } else {
+    if (clip && clip->opaque) {
+      ctx.has_opaque_clip = true;
+      ctx.clip_left = static_cast<int32_t>(clip->bounds.Left());
+      ctx.clip_top = static_cast<int32_t>(clip->bounds.Top());
+      ctx.clip_right = static_cast<int32_t>(clip->bounds.Right());
+      ctx.clip_bottom = static_cast<int32_t>(clip->bounds.Bottom());
+    }
+    sink.emit_span = &DirectSolidEmitSpanUnclipped;
+    sink.emit_alphas = &DirectSolidEmitAlphasUnclipped;
+  }
+
   SWRaster raster;
-  raster.RastePath(path, transform, clip_bounds);
-  auto& spans = raster.CurrentSpans();
+  raster.RasterPathDirect(path, transform, clip_bounds, sink, true);
+  return true;
+#else
+  (void)path;
+  (void)transform;
+  (void)clip_bounds;
+  (void)paint;
+  (void)stroke;
+  (void)allow_parallel_defer;
+  return false;
+#endif
+}
+
+void SWCanvas::BlendSpans(std::vector<Span> spans, Rect const& bounds,
+                          Rect const& clip_bounds, Paint const& paint,
+                          bool stroke) {
   if (spans.empty()) {
     return;
   }
@@ -295,7 +554,7 @@ void SWCanvas::RasterAndBlend(Path const& path, Matrix const& transform,
     // same bands and blend sequentially in record order on one worker, so
     // nothing has to flush for an overlap - only the watermark and the
     // uncapturable immediate writes below flush early.
-    Rect blend_bounds = raster.GetBounds();
+    Rect blend_bounds = bounds;
     if (!blend_bounds.Intersect(clip_bounds)) {
       return;
     }
@@ -329,70 +588,95 @@ void SWCanvas::RasterAndBlend(Path const& path, Matrix const& transform,
       shape.solid_pm = pm;
     } else {
       shape.paint = paint;
-      shape.descriptor = MakeBrushDescriptor(paint, stroke, raster.GetBounds());
+      shape.descriptor = MakeBrushDescriptor(paint, stroke, bounds);
     }
-    CaptureShapeBlend(std::vector<Span>(spans.begin(), spans.end()),
-                      std::move(shape), blend_bounds);
+    CaptureShapeBlend(std::move(spans), std::move(shape), blend_bounds);
     return;
   }
 
   uint32_t workers = context_->ThreadCount();
   bool worth_parallel =
-      context_->ParallelEnabled() && workers > 1 && !spans.empty();
+      context_->ParallelEnabled() && workers > 1 && spans.size() > 1;
+  int64_t total_px = 0;
+  int64_t min_parallel_px =
+      static_cast<int64_t>(context_->MinParallelDrawArea());
   if (worth_parallel) {
-    // Admission gate: the bounds-clip intersection is the conservative
-    // upper bound of this draw's covered area. Only draws whose serial
-    // cost clearly dominates the fixed dispatch cost go parallel; the
-    // threshold lives in SWContext so deployments can tune it.
-    Rect area = raster.GetBounds();
+    // Admission gate: first cheap bbox precheck, then exact covered pixel
+    // count so hollow strokes with huge bounding boxes do not wake the thread
+    // pool for a few hundred pixels. Accelerated SIMD fills have higher
+    // break-even pixel counts than scalar fills.
+    if (context_->AccelEnabled()) {
+      const int64_t accel_floor = paint.GetShader() ? 65536 : 393216;
+      min_parallel_px = std::max(min_parallel_px, accel_floor);
+    }
+    Rect area = bounds;
     if (area.Intersect(clip_bounds)) {
-      double covered = static_cast<double>(area.Width()) *
-                       static_cast<double>(area.Height());
-      worth_parallel =
-          covered >= static_cast<double>(context_->MinParallelDrawArea());
+      const double bbox_area = static_cast<double>(area.Width()) *
+                               static_cast<double>(area.Height());
+      if (bbox_area >= static_cast<double>(min_parallel_px)) {
+        for (const Span& span : spans) {
+          total_px += span.len;
+        }
+        worth_parallel = total_px >= min_parallel_px;
+      } else {
+        worth_parallel = false;
+      }
     } else {
       worth_parallel = false;
     }
   }
 
   if (worth_parallel) {
-    // Blend-band parallelism: the scan runs serially (it is ~1 ns/px; the
-    // cost of a draw lives in the blending writes, which sit at the memory
-    // bandwidth wall), then the row-sorted span list is split into
+    // Blend-band parallelism: the row-sorted span list is split into
     // pixel-balanced jobs. A span is an atomic row interval, so any split
     // point is safe: jobs never write the same pixel.
     uint32_t jobs = std::min<uint32_t>(workers, spans.size());
-    int64_t total_px = 0;
-    for (const Span& span : spans) {
-      total_px += span.len;
-    }
     // Cumulative-pixel targets; short tails collapse into empty jobs which
     // BlendSpans handles.
     int64_t target = std::max<int64_t>(total_px / jobs, 1);
-    std::vector<size_t> bounds(jobs + 1, spans.size());
-    bounds[0] = 0;
+    std::vector<size_t> job_bounds(jobs + 1, spans.size());
+    job_bounds[0] = 0;
     uint32_t next = 1;
     int64_t acc = 0;
     for (size_t i = 0; i < spans.size() && next < jobs; i++) {
       acc += spans[i].len;
       if (acc >= static_cast<int64_t>(next) * target) {
-        bounds[next++] = i + 1;
+        job_bounds[next++] = i + 1;
       }
     }
 
     auto clip = CurrentState()->clip;
     SWThreadPool::Get()->RunJobs(
         jobs, workers,
-        [this, &spans, &bounds, &paint, stroke, &clip,
-         &raster](uint32_t index) {
-          std::vector<Span> job_spans(spans.begin() + bounds[index],
-                                      spans.begin() + bounds[index + 1]);
-          BlendBandSpans(job_spans, paint, stroke, clip, raster.GetBounds());
+        [this, &spans, &job_bounds, &paint, stroke, &clip,
+         &bounds](uint32_t index) {
+          std::vector<Span> job_spans(spans.begin() + job_bounds[index],
+                                      spans.begin() + job_bounds[index + 1]);
+          BlendBandSpans(job_spans, paint, stroke, clip, bounds);
         });
     return;
   }
 
-  DoBrush(raster, paint, stroke);
+  BlendBandSpans(spans, paint, stroke, CurrentState()->clip, bounds);
+}
+
+void SWCanvas::RasterAndBlend(Path const& path, Matrix const& transform,
+                              Rect const& clip_bounds, Paint const& paint,
+                              bool stroke) {
+  if (!ShouldCaptureBlend() &&
+      TryRasterAndBlendDirectSolid(path, transform, clip_bounds, paint, stroke,
+                                   true)) {
+    return;
+  }
+
+  SWRaster raster;
+  raster.RastePath(path, transform, clip_bounds);
+  auto& spans = raster.CurrentSpans();
+  if (spans.empty()) {
+    return;
+  }
+  BlendSpans(std::vector<Span>(spans.begin(), spans.end()), raster.GetBounds(),
+             clip_bounds, paint, stroke);
 }
 
 void SWCanvas::BlendBandSpans(std::vector<Span> const& raw_spans,
@@ -400,21 +684,25 @@ void SWCanvas::BlendBandSpans(std::vector<Span> const& raw_spans,
                               std::shared_ptr<const RasterClip> const& clip,
                               Rect const& bounds) {
   std::vector<Span> clipped;
-  std::vector<Span> const* spans = nullptr;
+  std::vector<Span> const* spans = &raw_spans;
   if (clip) {
-    // Per-row composition over the const run-encoded clip: jobs touch
-    // disjoint spans, so this is lock-free.
-    clipped = ClipSpans(*clip, raw_spans);
-    if (clipped.empty()) {
+    if (clip->IsEmpty()) {
       return;
     }
-    spans = &clipped;
-  } else {
-    spans = &raw_spans;
+    if (!OpaqueClipCoversSpans(*clip, raw_spans.data(), raw_spans.size())) {
+      // Per-row composition over the const run-encoded clip: jobs touch
+      // disjoint spans, so this is lock-free.
+      clipped = ClipSpans(*clip, raw_spans.data(), raw_spans.size());
+      if (clipped.empty()) {
+        return;
+      }
+      spans = &clipped;
+    }
   }
 
 #ifdef SKITY_SW_ACCEL
-  if (TryAccelerateSolidFill(*spans, paint, stroke, bitmap_, context_)) {
+  if (TryAccelerateSolidFill(spans->data(), spans->size(), paint, stroke,
+                             bitmap_, context_)) {
     return;
   }
 #endif
@@ -505,29 +793,82 @@ void SWCanvas::BlendGlyphMaskWindow(
   auto surface_h = static_cast<int32_t>(bitmap_->Height());
   if (clip && clip->HasRuns()) {
     // The clip coverage varies per pixel: compose it into the glyph mask
-    // row by row (one staged clip row at a time) and blend the combined
-    // coverage.
-    std::vector<uint8_t> combined(static_cast<size_t>(width));
-    for (int32_t row = y; row < y + height; row++) {
-      StageClipRow(*clip, row, x, x + width, combined.data());
-      const uint8_t* glyph_row = mask + static_cast<size_t>(row - y) * stride;
-      for (int32_t i = 0; i < width; i++) {
-        combined[i] =
-            static_cast<uint8_t>(MulDiv255Round(glyph_row[i], combined[i]));
+    // using a monotonic clip cursor and Highway SIMD MulAlphaRow. Typical
+    // glyphs fit into one stack block so BlendMaskRect runs once for the whole
+    // rect instead of per row.
+    const size_t rect_bytes =
+        static_cast<size_t>(width) * static_cast<size_t>(height);
+    constexpr size_t kInlineBlockBytes = 4096;
+    size_t clip_cursor = 0;
+    const bool use_accel = context_->AccelEnabled();
+    if (rect_bytes <= kInlineBlockBytes) {
+      uint8_t combined[kInlineBlockBytes];
+      for (int32_t row = 0; row < height; row++) {
+        uint8_t* dst_row = combined + static_cast<size_t>(row) * width;
+        StageClipRow(*clip, y + row, x, x + width, dst_row, &clip_cursor);
+        const uint8_t* glyph_row = mask + static_cast<size_t>(row) * stride;
+        bool mul_done = false;
+#ifdef SKITY_SW_ACCEL
+        if (use_accel) {
+          sw_accel::MulAlphaRow(dst_row, glyph_row, static_cast<size_t>(width));
+          mul_done = true;
+        }
+#endif
+        if (!mul_done) {
+          for (int32_t i = 0; i < width; i++) {
+            dst_row[i] =
+                static_cast<uint8_t>(MulDiv255Round(glyph_row[i], dst_row[i]));
+          }
+        }
       }
 #ifdef SKITY_SW_ACCEL
       bool blended = false;
-      if (context_->AccelEnabled()) {
+      if (use_accel) {
         blended = sw_accel::BlendMaskRect(
             blend, color_pm, global_alpha, bitmap_addr, row_bytes, surface_w,
-            surface_h, x, row, combined.data(), width, width, 1);
+            surface_h, x, y, combined, static_cast<size_t>(width), width,
+            height);
       }
       if (!blended)
 #endif
       {
-        BlendGlyphMaskRect(combined.data(), width, x, row, width, 1,
-                           bitmap_addr, row_bytes, surface_w, surface_h,
+        BlendGlyphMaskRect(combined, static_cast<size_t>(width), x, y, width,
+                           height, bitmap_addr, row_bytes, surface_w, surface_h,
                            color_pm, global_alpha, blend);
+      }
+    } else {
+      std::vector<uint8_t> combined(static_cast<size_t>(width));
+      for (int32_t row = y; row < y + height; row++) {
+        StageClipRow(*clip, row, x, x + width, combined.data(), &clip_cursor);
+        const uint8_t* glyph_row = mask + static_cast<size_t>(row - y) * stride;
+        bool mul_done = false;
+#ifdef SKITY_SW_ACCEL
+        if (use_accel) {
+          sw_accel::MulAlphaRow(combined.data(), glyph_row,
+                                static_cast<size_t>(width));
+          mul_done = true;
+        }
+#endif
+        if (!mul_done) {
+          for (int32_t i = 0; i < width; i++) {
+            combined[i] =
+                static_cast<uint8_t>(MulDiv255Round(glyph_row[i], combined[i]));
+          }
+        }
+#ifdef SKITY_SW_ACCEL
+        bool blended = false;
+        if (use_accel) {
+          blended = sw_accel::BlendMaskRect(
+              blend, color_pm, global_alpha, bitmap_addr, row_bytes, surface_w,
+              surface_h, x, row, combined.data(), width, width, 1);
+        }
+        if (!blended)
+#endif
+        {
+          BlendGlyphMaskRect(combined.data(), width, x, row, width, 1,
+                             bitmap_addr, row_bytes, surface_w, surface_h,
+                             color_pm, global_alpha, blend);
+        }
       }
     }
   } else {
@@ -555,16 +896,17 @@ void SWCanvas::BlendShapeTaskSlice(ShapeBlendTask const& shape,
     // The hot path: slices pass through as pointers, no per-slice vector.
     std::vector<Span> clipped;
     if (shape.clip) {
-      // ClipSpans consumes a vector: materialize the slice only when a
-      // run-encoded clip is present (the serial DoBrush allocs the same
-      // way).
-      std::vector<Span> slice(spans, spans + count);
-      clipped = ClipSpans(*shape.clip, slice);
-      if (clipped.empty()) {
+      if (shape.clip->IsEmpty()) {
         return;
       }
-      spans = clipped.data();
-      count = clipped.size();
+      if (!OpaqueClipCoversSpans(*shape.clip, spans, count)) {
+        clipped = ClipSpans(*shape.clip, spans, count);
+        if (clipped.empty()) {
+          return;
+        }
+        spans = clipped.data();
+        count = clipped.size();
+      }
     }
 #ifdef SKITY_SW_ACCEL
     if (context_->AccelEnabled() &&
@@ -589,12 +931,21 @@ void SWCanvas::BlendShapeTaskSlice(ShapeBlendTask const& shape,
   // Shader / color-filter draws blend through the descriptor frozen at
   // capture (see ShapeBlendTask::descriptor); the solid fast path never
   // runs for them, so no accel call here either.
-  std::vector<Span> slice(spans, spans + count);
+  std::vector<Span> slice;
   if (shape.clip) {
-    slice = ClipSpans(*shape.clip, slice);
-    if (slice.empty()) {
+    if (shape.clip->IsEmpty()) {
       return;
     }
+    if (OpaqueClipCoversSpans(*shape.clip, spans, count)) {
+      slice.assign(spans, spans + count);
+    } else {
+      slice = ClipSpans(*shape.clip, spans, count);
+      if (slice.empty()) {
+        return;
+      }
+    }
+  } else {
+    slice.assign(spans, spans + count);
   }
   auto brush = CreateBrushFromDescriptor(shape.descriptor, slice);
   brush->Brush();
@@ -775,6 +1126,124 @@ void SWCanvas::OnDrawPath(const Path& path, const Paint& paint) {
                              draw_fill, draw_stroke);
 }
 
+void SWCanvas::OnDrawRect(const Rect& rect, const Paint& paint) {
+  SKITY_TRACE_EVENT(SWCanvas_OnDrawRect);
+
+  if (PeekLayerStack()) {
+    PeekLayerStack()->canvas->DrawRect(rect, paint);
+    return;
+  }
+
+  const Matrix& ctm = CurrentTransform();
+  if (paint.GetMaskFilter() || paint.GetImageFilter() ||
+      paint.GetStyle() != Paint::kFill_Style || paint.GetPathEffect() ||
+      !ctm.OnlyScaleAndTranslate()) {
+    Canvas::OnDrawRect(rect, paint);
+    return;
+  }
+
+  if (rect.IsEmpty()) {
+    return;
+  }
+
+  Rect device_rect;
+  ctm.MapRect(&device_rect, rect);
+  const float l = device_rect.Left();
+  const float t = device_rect.Top();
+  const float r = device_rect.Right();
+  const float b = device_rect.Bottom();
+  constexpr float kMaxExactCoord = 16384.f;
+  if (!std::isfinite(l) || !std::isfinite(t) || !std::isfinite(r) ||
+      !std::isfinite(b) || l >= r || t >= b || l < -kMaxExactCoord ||
+      t < -kMaxExactCoord || r > kMaxExactCoord || b > kMaxExactCoord ||
+      l != std::floor(l) || t != std::floor(t) || r != std::floor(r) ||
+      b != std::floor(b)) {
+    Canvas::OnDrawRect(rect, paint);
+    return;
+  }
+
+  const auto& clip = CurrentState()->clip;
+  if (clip && clip->IsEmpty()) {
+    return;
+  }
+
+  const Rect clip_bounds = GetScanClipBounds();
+  Rect scan_bounds = device_rect;
+  if (!scan_bounds.Intersect(clip_bounds)) {
+    return;
+  }
+  int32_t x0 = static_cast<int32_t>(std::floor(scan_bounds.Left()));
+  int32_t y0 = static_cast<int32_t>(std::floor(scan_bounds.Top()));
+  int32_t x1 = static_cast<int32_t>(std::ceil(scan_bounds.Right()));
+  int32_t y1 = static_cast<int32_t>(std::ceil(scan_bounds.Bottom()));
+  if (clip && clip->opaque) {
+    x0 = std::max(x0, static_cast<int32_t>(clip->bounds.Left()));
+    y0 = std::max(y0, static_cast<int32_t>(clip->bounds.Top()));
+    x1 = std::min(x1, static_cast<int32_t>(clip->bounds.Right()));
+    y1 = std::min(y1, static_cast<int32_t>(clip->bounds.Bottom()));
+  }
+  const int32_t surf_w = static_cast<int32_t>(bitmap_->Width());
+  const int32_t surf_h = static_cast<int32_t>(bitmap_->Height());
+  x0 = std::max(x0, 0);
+  y0 = std::max(y0, 0);
+  x1 = std::min(x1, surf_w);
+  y1 = std::min(y1, surf_h);
+  if (x0 >= x1 || y0 >= y1) {
+    return;
+  }
+
+#ifdef SKITY_SW_ACCEL
+  if (!ShouldCaptureBlend() && !paint.GetShader() && context_->AccelEnabled() &&
+      (!clip || clip->opaque) &&
+      sw_accel::SupportsSolidMode(paint.GetBlendMode()) &&
+      bitmap_->GetAlphaType() == AlphaType::kPremul_AlphaType &&
+      bitmap_->GetColorType() == ColorType::kRGBA) {
+    const uint32_t src_pm = ResolveSolidPMColor(paint, false, bitmap_);
+    const int32_t rect_w = x1 - x0;
+    const int32_t rect_h = y1 - y0;
+    const uint32_t workers = context_->ThreadCount();
+    const double parallel_floor = std::max<double>(
+        static_cast<double>(context_->MinParallelDrawArea()), 393216.0);
+    const bool parallel =
+        context_->ParallelEnabled() && workers > 1 && rect_h > 1 &&
+        static_cast<double>(rect_w) * static_cast<double>(rect_h) >=
+            parallel_floor;
+    if (parallel && sw_accel::Available()) {
+      const uint32_t jobs =
+          std::min<uint32_t>(workers, static_cast<uint32_t>(rect_h));
+      SWThreadPool::Get()->RunJobs(jobs, workers, [&](uint32_t index) {
+        const int32_t strip_y0 =
+            y0 +
+            static_cast<int32_t>((static_cast<int64_t>(rect_h) * index) / jobs);
+        const int32_t strip_y1 =
+            y0 + static_cast<int32_t>(
+                     (static_cast<int64_t>(rect_h) * (index + 1)) / jobs);
+        if (strip_y0 < strip_y1) {
+          sw_accel::FillSolidRect(paint.GetBlendMode(), src_pm,
+                                  bitmap_->GetPixelAddr(), bitmap_->RowBytes(),
+                                  surf_w, surf_h, x0, strip_y0, rect_w,
+                                  strip_y1 - strip_y0);
+        }
+      });
+      return;
+    }
+    if (sw_accel::FillSolidRect(paint.GetBlendMode(), src_pm,
+                                bitmap_->GetPixelAddr(), bitmap_->RowBytes(),
+                                surf_w, surf_h, x0, y0, rect_w, rect_h)) {
+      return;
+    }
+  }
+#endif
+
+  std::vector<Span> spans;
+  spans.reserve(static_cast<size_t>(y1 - y0));
+  const int32_t len = x1 - x0;
+  for (int32_t y = y0; y < y1; y++) {
+    spans.push_back(Span{x0, y, len, 255});
+  }
+  BlendSpans(std::move(spans), device_rect, clip_bounds, paint, false);
+}
+
 void SWCanvas::OnDrawPaint(const Paint& paint) {
   SKITY_TRACE_EVENT(SWCanvas_OnDrawPaint);
 
@@ -787,13 +1256,87 @@ void SWCanvas::OnDrawPaint(const Paint& paint) {
   // it, so the batch flushes first.
   FlushPendingTasks();
 
-  Path path;
-  path.AddRect(Rect::MakeWH(Width(), Height()));
+  const auto& clip = CurrentState()->clip;
+  if (clip && clip->IsEmpty()) {
+    return;
+  }
 
-  SWRaster raster;
-  raster.RastePath(path, Matrix{}, GetScanClipBounds());
+  const Rect surface_rect = Rect::MakeWH(Width(), Height());
+  const Rect clip_bounds = GetScanClipBounds();
+  Rect scan_bounds = surface_rect;
+  if (!scan_bounds.Intersect(clip_bounds)) {
+    return;
+  }
+  int32_t x0 = static_cast<int32_t>(std::floor(scan_bounds.Left()));
+  int32_t y0 = static_cast<int32_t>(std::floor(scan_bounds.Top()));
+  int32_t x1 = static_cast<int32_t>(std::ceil(scan_bounds.Right()));
+  int32_t y1 = static_cast<int32_t>(std::ceil(scan_bounds.Bottom()));
+  if (clip && clip->opaque) {
+    x0 = std::max(x0, static_cast<int32_t>(clip->bounds.Left()));
+    y0 = std::max(y0, static_cast<int32_t>(clip->bounds.Top()));
+    x1 = std::min(x1, static_cast<int32_t>(clip->bounds.Right()));
+    y1 = std::min(y1, static_cast<int32_t>(clip->bounds.Bottom()));
+  }
+  const int32_t surf_w = static_cast<int32_t>(bitmap_->Width());
+  const int32_t surf_h = static_cast<int32_t>(bitmap_->Height());
+  x0 = std::max(x0, 0);
+  y0 = std::max(y0, 0);
+  x1 = std::min(x1, surf_w);
+  y1 = std::min(y1, surf_h);
+  if (x0 >= x1 || y0 >= y1) {
+    return;
+  }
 
-  DoBrush(raster, paint, false);
+#ifdef SKITY_SW_ACCEL
+  if (!paint.GetShader() && context_->AccelEnabled() &&
+      (!clip || clip->opaque) &&
+      sw_accel::SupportsSolidMode(paint.GetBlendMode()) &&
+      bitmap_->GetAlphaType() == AlphaType::kPremul_AlphaType &&
+      bitmap_->GetColorType() == ColorType::kRGBA) {
+    const uint32_t src_pm = ResolveSolidPMColor(paint, false, bitmap_);
+    const int32_t rect_w = x1 - x0;
+    const int32_t rect_h = y1 - y0;
+    const uint32_t workers = context_->ThreadCount();
+    const double parallel_floor = std::max<double>(
+        static_cast<double>(context_->MinParallelDrawArea()), 393216.0);
+    const bool parallel =
+        context_->ParallelEnabled() && workers > 1 && rect_h > 1 &&
+        static_cast<double>(rect_w) * static_cast<double>(rect_h) >=
+            parallel_floor;
+    if (parallel && sw_accel::Available()) {
+      const uint32_t jobs =
+          std::min<uint32_t>(workers, static_cast<uint32_t>(rect_h));
+      SWThreadPool::Get()->RunJobs(jobs, workers, [&](uint32_t index) {
+        const int32_t strip_y0 =
+            y0 +
+            static_cast<int32_t>((static_cast<int64_t>(rect_h) * index) / jobs);
+        const int32_t strip_y1 =
+            y0 + static_cast<int32_t>(
+                     (static_cast<int64_t>(rect_h) * (index + 1)) / jobs);
+        if (strip_y0 < strip_y1) {
+          sw_accel::FillSolidRect(paint.GetBlendMode(), src_pm,
+                                  bitmap_->GetPixelAddr(), bitmap_->RowBytes(),
+                                  surf_w, surf_h, x0, strip_y0, rect_w,
+                                  strip_y1 - strip_y0);
+        }
+      });
+      return;
+    }
+    if (sw_accel::FillSolidRect(paint.GetBlendMode(), src_pm,
+                                bitmap_->GetPixelAddr(), bitmap_->RowBytes(),
+                                surf_w, surf_h, x0, y0, rect_w, rect_h)) {
+      return;
+    }
+  }
+#endif
+
+  std::vector<Span> spans;
+  spans.reserve(static_cast<size_t>(y1 - y0));
+  const int32_t len = x1 - x0;
+  for (int32_t y = y0; y < y1; y++) {
+    spans.push_back(Span{x0, y, len, 255});
+  }
+  BlendBandSpans(spans, paint, false, clip, surface_rect);
 }
 
 void SWCanvas::OnSaveLayer(const Rect& bounds, const Paint& paint) {
@@ -1101,15 +1644,19 @@ void SWCanvas::FillGlyphs(uint32_t count, const GlyphID* glyphs,
   }
   std::vector<const GlyphData*> glyphs_data(path_glyphs.size());
   font.LoadGlyphPath(path_ids.data(), path_ids.size(), glyphs_data.data());
+  const Rect scan_clip = GetScanClipBounds();
   for (size_t i = 0; i < path_glyphs.size(); i++) {
     const uint32_t k = path_glyphs[i];
     const auto& path = glyphs_data[i]->GetPath();
-    auto transform = Matrix::Translate(position_x[k], position_y[k]);
+    auto transform =
+        CurrentTransform() * Matrix::Translate(position_x[k], position_y[k]);
+    if (TryRasterAndBlendDirectSolid(path, transform, scan_clip, paint, false,
+                                     false)) {
+      continue;
+    }
 
     SWRaster raster;
-
-    raster.RastePath(path, CurrentTransform() * transform, GetScanClipBounds());
-
+    raster.RastePath(path, transform, scan_clip);
     DoBrush(raster, paint, false);
   }
 }
@@ -1123,9 +1670,11 @@ void SWCanvas::StrokeGlyphs(uint32_t count, const GlyphID* glyphs,
   FlushPendingTasks();
   std::vector<const GlyphData*> glyphs_data(count);
   font.LoadGlyphPath(glyphs, count, glyphs_data.data());
+  const Rect scan_clip = GetScanClipBounds();
   for (uint32_t k = 0; k < count; k++) {
     auto& path = glyphs_data[k]->GetPath();
-    auto transform = Matrix::Translate(position_x[k], position_y[k]);
+    auto transform =
+        CurrentTransform() * Matrix::Translate(position_x[k], position_y[k]);
 
     Stroke stroke(paint);
     Path quad;
@@ -1133,11 +1682,13 @@ void SWCanvas::StrokeGlyphs(uint32_t count, const GlyphID* glyphs,
     stroke.QuadPath(path, &quad);
     stroke.StrokePath(quad, &outline);
 
+    if (TryRasterAndBlendDirectSolid(outline, transform, scan_clip, paint, true,
+                                     false)) {
+      continue;
+    }
+
     SWRaster raster;
-
-    raster.RastePath(outline, CurrentTransform() * transform,
-                     GetScanClipBounds());
-
+    raster.RastePath(outline, transform, scan_clip);
     DoBrush(raster, paint, true);
   }
 }
@@ -1174,10 +1725,7 @@ void SWCanvas::OnDrawImageRect(std::shared_ptr<Image> image, const Rect& src,
                                    TileMode::kDecal, local_matrix);
   work_paint.SetShader(std::move(shader));
 
-  Path path;
-  path.AddRect(dst);
-
-  this->OnDrawPath(path, work_paint);
+  this->OnDrawRect(dst, work_paint);
 }
 
 void SWCanvas::OnSave() {
