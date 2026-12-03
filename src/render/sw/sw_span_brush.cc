@@ -584,11 +584,12 @@ class AcceleratedGradientColorBrush : public GradientColorBrush {
     }
     if (use_accel_) {
       Bitmap* bitmap = CurrentBitmap();
+      const bool bgra = bitmap->GetColorType() == ColorType::kBGRA;
       if (sw_accel::FillGradientSpans(
               params_, GetBlendMode(), bitmap->GetPixelAddr(),
               bitmap->RowBytes(), static_cast<int32_t>(bitmap->Width()),
-              static_cast<int32_t>(bitmap->Height()), GetSpans(),
-              GetSpanSize())) {
+              static_cast<int32_t>(bitmap->Height()), GetSpans(), GetSpanSize(),
+              bgra)) {
         return;
       }
       // Disabled or unavailable at draw time; nothing has been written yet.
@@ -601,6 +602,8 @@ class AcceleratedGradientColorBrush : public GradientColorBrush {
     if (!sw_accel::Available()) {
       return false;
     }
+    params_.lut_bgra =
+        CurrentBitmap()->GetColorType() == ColorType::kBGRA ? 1 : 0;
     const auto& offsets = info_.color_offsets;
     const int32_t count = static_cast<int32_t>(info_.colors.size());
     // A short offsets table would read out of bounds below (the legacy scan
@@ -750,15 +753,18 @@ class AcceleratedGradientColorBrush : public GradientColorBrush {
       return false;
     }
     if (cf != nullptr) {
+      // FilterColor works in the PMColor convention; the draw-local LUT
+      // lands back in the destination's word order.
+      const bool bgra = params_.lut_bgra != 0;
       const uint8_t ga = params_.global_alpha;
       const PMColor opacity = ColorSetARGB(ga, ga, ga, ga);
       for (int32_t i = 0; i < 512; i++) {
-        PMColor c = PMColorSwapRB(base_lut[i]);
+        PMColor c = bgra ? base_lut[i] : PMColorSwapRB(base_lut[i]);
         if (ga != 255) {
           c = PMColorMul(c, opacity);
         }
         c = cf->FilterColor(c);
-        filtered_lut_[i] = PMColorSwapRB(c);
+        filtered_lut_[i] = bgra ? c : PMColorSwapRB(c);
       }
       params_.lut = filtered_lut_.data();
       params_.global_alpha = 255;
@@ -791,9 +797,10 @@ std::unique_ptr<GradientColorBrush> GradientColorBrush::MakeGradientColorBrush(
        type == Shader::GradientType::kRadial ||
        type == Shader::GradientType::kSweep ||
        type == Shader::GradientType::kConical) &&
-      info.colors.size() >= 2 &&
+      info.colors.size() >= 2 && SWRenderTarget::IsWritable(bitmap) &&
       bitmap->GetAlphaType() == AlphaType::kPremul_AlphaType &&
-      bitmap->GetColorType() == ColorType::kRGBA) {
+      (bitmap->GetColorType() == ColorType::kRGBA ||
+       bitmap->GetColorType() == ColorType::kBGRA)) {
     return std::make_unique<AcceleratedGradientColorBrush>(
         spans, bitmap, color_filter, blend, info, type, device_to_local,
         global_alpha);
@@ -825,12 +832,23 @@ std::unique_ptr<GradientColorBrush> GradientColorBrush::MakeGradientColorBrush(
 #ifdef SKITY_SW_ACCEL
 namespace {
 
-void ApplyColorFilterRowCallback(uint32_t* pixels_mem, size_t count,
-                                 const void* ctx) {
+// The callback contract works on destination-order memory words;
+// FilterColor itself works in the PMColor convention, so the conversions
+// depend on the surface layout (identity for kBGRA).
+void ApplyColorFilterRowCallbackRGBA(uint32_t* pixels_mem, size_t count,
+                                     const void* ctx) {
   const auto* filter = static_cast<const ColorFilter*>(ctx);
   for (size_t i = 0; i < count; i++) {
     pixels_mem[i] =
         PMColorSwapRB(filter->FilterColor(PMColorSwapRB(pixels_mem[i])));
+  }
+}
+
+void ApplyColorFilterRowCallbackBGRA(uint32_t* pixels_mem, size_t count,
+                                     const void* ctx) {
+  const auto* filter = static_cast<const ColorFilter*>(ctx);
+  for (size_t i = 0; i < count; i++) {
+    pixels_mem[i] = filter->FilterColor(pixels_mem[i]);
   }
 }
 
@@ -852,11 +870,11 @@ PixmapBrush::PixmapBrush(std::vector<Span> const& spans, Bitmap* bitmap,
       bitmap_sampler_(*texture_.get(), sampling, x_tile_mode, y_tile_mode,
                       target_space) {
 #ifdef SKITY_SW_ACCEL
-  // Accelerated configurations: kRGBA textures without a color transform,
-  // nearest/linear filtering, every blend mode, optional color filter, a
-  // finite transform and a texture whose byte offsets fit the kernel's u32
-  // math. Cubic sampling, exotic texture formats and degenerate textures keep
-  // the scalar sampler path.
+  // Accelerated configurations: kRGBA/kBGRA textures without a color
+  // transform, nearest/linear filtering, every blend mode, optional color
+  // filter, a finite transform and a texture whose byte offsets fit the
+  // kernel's u32 math. Cubic sampling, exotic texture formats and degenerate
+  // textures keep the scalar sampler path.
   const bool offsets_fit =
       texture_->RowBytes() >= static_cast<size_t>(texture_->Width()) * 4 &&
       texture_->RowBytes() * texture_->Height() <= 0xffffffffull;
@@ -868,15 +886,17 @@ PixmapBrush::PixmapBrush(std::vector<Span> const& spans, Bitmap* bitmap,
   for (float entry : matrix) {
     finite = finite && std::isfinite(entry);
   }
-  // The destination surface must be premul RGBA too: the kernels blend and
-  // store raw memory words in the kRGBA layout, so a BGRA (or unpremul)
-  // target would come back channel-swapped - those draws keep the scalar
-  // path (same gate as the gradient brush).
+  // The destination surface must be premul RGBA or BGRA: the kernels blend
+  // and store raw memory words, and a texture whose channel order differs
+  // from the destination's swaps R/B during the fetch. Unpremul targets keep
+  // the scalar path (same gate as the gradient brush).
   accel_ok_ = sw_accel::SupportsImageMode(blend) && texture_->Width() >= 1 &&
               texture_->Height() >= 1 && offsets_fit && finite &&
-              !sampling.UseCubic() &&
-              texture_->GetColorType() == ColorType::kRGBA &&
-              bitmap->GetColorType() == ColorType::kRGBA &&
+              !sampling.UseCubic() && SWRenderTarget::IsWritable(bitmap) &&
+              (texture_->GetColorType() == ColorType::kRGBA ||
+               texture_->GetColorType() == ColorType::kBGRA) &&
+              (bitmap->GetColorType() == ColorType::kRGBA ||
+               bitmap->GetColorType() == ColorType::kBGRA) &&
               bitmap->GetAlphaType() == AlphaType::kPremul_AlphaType &&
               bitmap_sampler_.ColorTransformIsNoop();
   if (accel_ok_) {
@@ -893,6 +913,9 @@ PixmapBrush::PixmapBrush(std::vector<Span> const& spans, Bitmap* bitmap,
     accel_params_.x_tile_mode = static_cast<int32_t>(x_tile_mode);
     accel_params_.y_tile_mode = static_cast<int32_t>(y_tile_mode);
     accel_params_.bilinear = sampling.filter == FilterMode::kLinear;
+    accel_params_.tex_bgra =
+        texture_->GetColorType() == ColorType::kBGRA ? 1 : 0;
+    accel_params_.dst_bgra = bitmap->GetColorType() == ColorType::kBGRA ? 1 : 0;
     // Premul-fold only for kUnpremul textures, exactly like the scalar
     // brush's CalculateColor (ColorToPMColor on the unpremul sample): a
     // kOpaque label means the texels are taken as premul already - CBDT
@@ -910,7 +933,9 @@ PixmapBrush::PixmapBrush(std::vector<Span> const& spans, Bitmap* bitmap,
         accel_params_.color_filter.blend_mode = blend_cf->GetBlendMode();
       } else {
         accel_params_.color_filter.kind = sw_accel::ColorFilterKind::kCallback;
-        accel_params_.color_filter.callback = &ApplyColorFilterRowCallback;
+        accel_params_.color_filter.callback =
+            accel_params_.dst_bgra != 0 ? &ApplyColorFilterRowCallbackBGRA
+                                        : &ApplyColorFilterRowCallbackRGBA;
         accel_params_.color_filter.callback_ctx = color_filter;
       }
     }

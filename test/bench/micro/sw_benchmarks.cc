@@ -56,6 +56,31 @@ static void BM_SWExamplePremulAlphaLegacy(benchmark::State& state) {
   RunExamplePremulScene(state);
 }
 BENCHMARK(BM_SWExamplePremulAlphaLegacy)->Unit(benchmark::kMicrosecond);
+
+// The same scene on a kBGRA surface (the Windows-native layout): the
+// accelerated run exercises the BGRA word-order kernels end to end.
+static void RunExamplePremulSceneBGRA(benchmark::State& state) {
+  skity::Bitmap bitmap(1000, 800, skity::AlphaType::kPremul_AlphaType,
+                       skity::ColorType::kBGRA);
+  auto canvas = skity::Canvas::MakeSoftwareCanvas(&bitmap);
+  skity::Paint paint;
+  paint.SetColor(skity::Color_WHITE);
+  for (auto _ : state) {
+    canvas->DrawPaint(paint);
+    skity::example::basic::draw_canvas(canvas.get());
+  }
+}
+
+static void BM_SWExamplePremulAlphaBGRA(benchmark::State& state) {
+  RunExamplePremulSceneBGRA(state);
+}
+BENCHMARK(BM_SWExamplePremulAlphaBGRA)->Unit(benchmark::kMicrosecond);
+
+static void BM_SWExamplePremulAlphaBGRALegacy(benchmark::State& state) {
+  AccelToggle toggle(false);
+  RunExamplePremulSceneBGRA(state);
+}
+BENCHMARK(BM_SWExamplePremulAlphaBGRALegacy)->Unit(benchmark::kMicrosecond);
 #endif
 
 // Per-section breakdown of the example scene. Each section is drawn with the
@@ -134,7 +159,8 @@ void RunSolidBlend(benchmark::State& state) {
   for (auto _ : state) {
     if constexpr (kUseAccel) {
       skity::sw_accel::FillSolidSpans(kMode, src_pm, base, kBlendW * 4, kBlendW,
-                                      kBlendH, spans.data(), spans.size());
+                                      kBlendH, spans.data(), spans.size(),
+                                      false);
     } else {
       for (const skity::Span& span : spans) {
         uint32_t* row =
@@ -273,6 +299,41 @@ static void BM_SWDrawBigImageLegacy(benchmark::State& state) {
   BM_SWDrawBigImage(state);
 }
 BENCHMARK(BM_SWDrawBigImageLegacy)->Unit(benchmark::kMicrosecond);
+
+// 1:1 image blit onto a kBGRA surface from a kBGRA texture: same memcpy
+// fast path, BGRA word order.
+static void RunBigImageBGRA(benchmark::State& state) {
+  skity::Bitmap bitmap1(1000, 800, skity::AlphaType::kPremul_AlphaType,
+                        skity::ColorType::kBGRA);
+  auto canvas1 = skity::Canvas::MakeSoftwareCanvas(&bitmap1);
+
+  skity::Paint paint;
+  paint.SetColor(skity::Color_WHITE);
+  canvas1->DrawPaint(paint);
+  skity::example::basic::draw_canvas(canvas1.get());
+
+  skity::Bitmap bitmap2(1000, 800, skity::AlphaType::kPremul_AlphaType,
+                        skity::ColorType::kBGRA);
+  auto canvas2 = skity::Canvas::MakeSoftwareCanvas(&bitmap2);
+  std::shared_ptr<skity::Image> image =
+      skity::Image::MakeImage(bitmap1.GetPixmap());
+
+  for (auto _ : state) {
+    canvas2->DrawImage(image,
+                       skity::Rect::MakeWH(image->Width(), image->Height()));
+  }
+}
+
+static void BM_SWDrawBigImageBGRA(benchmark::State& state) {
+  RunBigImageBGRA(state);
+}
+BENCHMARK(BM_SWDrawBigImageBGRA)->Unit(benchmark::kMicrosecond);
+
+static void BM_SWDrawBigImageBGRALegacy(benchmark::State& state) {
+  AccelToggle toggle(false);
+  RunBigImageBGRA(state);
+}
+BENCHMARK(BM_SWDrawBigImageBGRALegacy)->Unit(benchmark::kMicrosecond);
 
 static void BM_SWDrawImageMultiply(benchmark::State& state) {
   skity::Bitmap bitmap1(512, 512, skity::AlphaType::kPremul_AlphaType);
@@ -531,6 +592,34 @@ static void BM_SWDrawManySmallRects(benchmark::State& state) {
   state.SetItemsProcessed(state.iterations() * kRows * kCols);
 }
 BENCHMARK(BM_SWDrawManySmallRects)->Unit(benchmark::kMicrosecond);
+
+static void BM_SWDrawManySmallRectsBGRA(benchmark::State& state) {
+  skity::Bitmap bitmap(1000, 800, skity::AlphaType::kPremul_AlphaType,
+                       skity::ColorType::kBGRA);
+  auto canvas = skity::Canvas::MakeSoftwareCanvas(&bitmap);
+  skity::Paint paint;
+  paint.SetColor(skity::Color_BLUE);
+  paint.SetAntiAlias(true);
+
+  constexpr int kRows = 100;
+  constexpr int kCols = 100;
+  std::vector<skity::Rect> rects;
+  rects.reserve(kRows * kCols);
+  for (int r = 0; r < kRows; r++) {
+    for (int c = 0; c < kCols; c++) {
+      rects.push_back(skity::Rect::MakeXYWH(
+          static_cast<float>(c * 10), static_cast<float>(r * 8), 6.f, 5.f));
+    }
+  }
+
+  for (auto _ : state) {
+    for (const skity::Rect& rect : rects) {
+      canvas->DrawRect(rect, paint);
+    }
+  }
+  state.SetItemsProcessed(state.iterations() * kRows * kCols);
+}
+BENCHMARK(BM_SWDrawManySmallRectsBGRA)->Unit(benchmark::kMicrosecond);
 
 // Text through the legacy path-rasterization pipeline (M2-2 replaces it with
 // the A8 glyph atlas): per-glyph path load, path rasterization and mask

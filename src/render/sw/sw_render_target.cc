@@ -117,7 +117,7 @@ void BlendGlyphMaskRect(const uint8_t* mask, size_t mask_stride, int32_t x,
                         int32_t y, int32_t width, int32_t height,
                         uint8_t* dst_base, size_t row_bytes, int32_t dst_width,
                         int32_t dst_height, PMColor src_pm,
-                        uint8_t global_alpha, BlendMode blend) {
+                        uint8_t global_alpha, BlendMode blend, bool dst_bgra) {
   if (mask == nullptr || dst_base == nullptr || width <= 0 || height <= 0) {
     return;
   }
@@ -133,13 +133,14 @@ void BlendGlyphMaskRect(const uint8_t* mask, size_t mask_stride, int32_t x,
   mask +=
       static_cast<size_t>(y0 - y) * mask_stride + static_cast<size_t>(x0 - x);
   const size_t count = static_cast<size_t>(x1 - x0);
-  // Memory words are 0xAABBGGRR; the blend runs in the 0xAARRGGBB PM domain
-  // with the swap at the boundary. The global alpha is the color-level
-  // opacity and the raw mask byte the write-side coverage: every mode
-  // blends the opacity-applied source at full coverage and interpolates the
-  // result with the destination, so kClear/kPlus/kSrc keep the destination
-  // under partial mask exactly like the GPU (and like the SIMD mask
-  // kernel's SrcOver lanes).
+  // The blend runs in the 0xAARRGGBB PM domain; kRGBA memory words
+  // (0xAABBGGRR) swap at the boundary, kBGRA words (0xAARRGGBB) already are
+  // the PM layout. The global alpha is the color-level opacity and the raw
+  // mask byte the write-side coverage: every mode blends the opacity-applied
+  // source at full coverage and interpolates the result with the
+  // destination, so kClear/kPlus/kSrc keep the destination under partial
+  // mask exactly like the GPU (and like the SIMD mask kernel's SrcOver
+  // lanes).
   const PMColor opacity_src =
       global_alpha == 255
           ? src_pm
@@ -152,9 +153,10 @@ void BlendGlyphMaskRect(const uint8_t* mask, size_t mask_stride, int32_t x,
     const uint8_t* mask_row =
         mask + static_cast<size_t>(row - y0) * mask_stride;
     for (size_t i = 0; i < count; i++) {
-      dst32[i] = PMColorSwapRB(ApplyCoverage(
-          PorterDuffBlend(opacity_src, PMColorSwapRB(dst32[i]), blend),
-          PMColorSwapRB(dst32[i]), mask_row[i]));
+      const uint32_t d_pm = dst_bgra ? dst32[i] : PMColorSwapRB(dst32[i]);
+      const uint32_t out = ApplyCoverage(
+          PorterDuffBlend(opacity_src, d_pm, blend), d_pm, mask_row[i]);
+      dst32[i] = dst_bgra ? out : PMColorSwapRB(out);
     }
   }
 }

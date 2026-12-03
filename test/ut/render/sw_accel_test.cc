@@ -65,6 +65,14 @@ uint32_t ReferenceBlend(BlendMode mode, uint32_t src_pm, uint32_t dst_mem,
       skity::PMColorSwapRB(dst_mem), cover));
 }
 
+// Same chain on kBGRA memory words (0xAARRGGBB): the word already IS the
+// PMColor layout, so no conversion is needed at the boundary.
+uint32_t ReferenceBlendBGRA(BlendMode mode, uint32_t src_pm, uint32_t dst_mem,
+                            uint8_t cover) {
+  return skity::ApplyCoverage(skity::PorterDuffBlend(src_pm, dst_mem, mode),
+                              dst_mem, cover);
+}
+
 constexpr int32_t kWidth = 64;
 constexpr int32_t kHeight = 5;
 
@@ -156,8 +164,73 @@ TEST(SWAccel, SolidSpansMatchScalarReference) {
           round % 3 == 0 ? edge_colors[round % 3] : RandomColor(state);
       ASSERT_TRUE(FillSolidSpans(
           mode, src_pm, reinterpret_cast<uint8_t*>(actual.data()), kWidth * 4,
-          kWidth, kHeight, spans.data(), spans.size()));
+          kWidth, kHeight, spans.data(), spans.size(), false));
       FillReference(expect, spans, mode, src_pm);
+      if (mode == BlendMode::kSoftLight) {
+        for (size_t i = 0; i < expect.size(); i++) {
+          for (int shift = 0; shift < 32; shift += 8) {
+            const int32_t d =
+                static_cast<int32_t>((expect[i] >> shift) & 0xff) -
+                static_cast<int32_t>((actual[i] >> shift) & 0xff);
+            ASSERT_LE(d < 0 ? -d : d, 1)
+                << "round " << round << " pixel " << i << " shift " << shift;
+          }
+        }
+      } else {
+        ASSERT_EQ(expect, actual) << "round " << round;
+      }
+    }
+  }
+}
+
+TEST(SWAccel, SolidSpansBGRAMatchScalarReference) {
+  uint32_t state = 0x85ebca6bu;
+  std::vector<BlendMode> modes;
+  for (int m = 0; m <= static_cast<int>(BlendMode::kLastMode); m++) {
+    modes.push_back(static_cast<BlendMode>(m));
+  }
+
+  for (int round = 0; round < 10; round++) {
+    for (BlendMode mode : modes) {
+      // Destination holds BGRA memory words; the same bit patterns work.
+      std::vector<uint32_t> actual(kWidth * kHeight);
+      std::vector<uint32_t> expect(kWidth * kHeight);
+      for (auto& px : expect) {
+        px = skity::PMColorSwapRB(RandomColor(state));
+      }
+      actual = expect;
+
+      std::vector<Span> spans = RandomSpans(state);
+      if (mode != BlendMode::kSrcOver) {
+        spans = FullCoverSpans(spans);
+      }
+      uint32_t src_pm = RandomColor(state);
+      ASSERT_TRUE(FillSolidSpans(
+          mode, src_pm, reinterpret_cast<uint8_t*>(actual.data()), kWidth * 4,
+          kWidth, kHeight, spans.data(), spans.size(), true));
+      for (const Span& span : spans) {
+        int32_t x = span.x;
+        int32_t y = span.y;
+        int32_t len = span.len;
+        if (y < 0 || y >= kHeight || x >= kWidth || len <= 0) {
+          continue;
+        }
+        if (x < 0) {
+          len += x;
+          x = 0;
+        }
+        if (x + len > kWidth) {
+          len = kWidth - x;
+        }
+        int32_t cover = span.cover < 0     ? 0
+                        : span.cover > 255 ? 255
+                                           : span.cover;
+        for (int32_t i = 0; i < len; i++) {
+          size_t idx = static_cast<size_t>(y) * kWidth + x + i;
+          expect[idx] = ReferenceBlendBGRA(mode, src_pm, expect[idx],
+                                           static_cast<uint8_t>(cover));
+        }
+      }
       if (mode == BlendMode::kSoftLight) {
         for (size_t i = 0; i < expect.size(); i++) {
           for (int shift = 0; shift < 32; shift += 8) {
@@ -188,7 +261,7 @@ TEST(SWAccel, SolidSpansClampOutOfBounds) {
   ASSERT_TRUE(FillSolidSpans(BlendMode::kSrcOver, 0xffffffffu,
                              reinterpret_cast<uint8_t*>(actual.data()),
                              kWidth * 4, kWidth, kHeight, spans.data(),
-                             spans.size()));
+                             spans.size(), false));
   FillReference(expect, spans, BlendMode::kSrcOver, 0xffffffffu);
   EXPECT_EQ(expect, actual);
 }
@@ -208,7 +281,7 @@ TEST(SWAccel, RuntimeSwitchTogglesFallback) {
   EXPECT_TRUE(skity::sw_accel::IsEnabled());
   EXPECT_TRUE(FillSolidSpans(BlendMode::kSrc, 0xff00ff00u,
                              reinterpret_cast<uint8_t*>(bitmap.data()),
-                             kWidth * 4, kWidth, 1, &span, 1));
+                             kWidth * 4, kWidth, 1, &span, 1, false));
 
   // Disabled at runtime: the brush layer checks IsEnabled() and falls back
   // to the legacy path; the raw kernel entry points still run the dispatched
@@ -219,13 +292,13 @@ TEST(SWAccel, RuntimeSwitchTogglesFallback) {
   EXPECT_FALSE(skity::sw_accel::IsEnabled());
   EXPECT_TRUE(FillSolidSpans(BlendMode::kSrc, 0xff00ff00u,
                              reinterpret_cast<uint8_t*>(bitmap.data()),
-                             kWidth * 4, kWidth, 1, &span, 1));
+                             kWidth * 4, kWidth, 1, &span, 1, false));
 
   // Restore for the other tests.
   skity::sw_accel::SetEnabled(true);
   EXPECT_TRUE(FillSolidSpans(BlendMode::kSrc, 0xff00ff00u,
                              reinterpret_cast<uint8_t*>(bitmap.data()),
-                             kWidth * 4, kWidth, 1, &span, 1));
+                             kWidth * 4, kWidth, 1, &span, 1, false));
 }
 
 // ---------------------------------------------------------------------------
@@ -717,7 +790,7 @@ TEST(SWAccel, GradientFetchMatchesScalarReference) {
     }
     ASSERT_TRUE(skity::sw_accel::FillGradientSpans(
         p, BlendMode::kSrc, reinterpret_cast<uint8_t*>(bitmap.data()), kW * 4,
-        kW, kH, spans.data(), spans.size()));
+        kW, kH, spans.data(), spans.size(), false));
     // Apply in span order like the fill does.
     std::vector<uint32_t> expect(kW * kH, 0xdeadbeefu);
     for (const Span& span : spans) {
@@ -793,7 +866,7 @@ TEST(SWAccel, GradientSweepMatchesScalarReference) {
     }
     ASSERT_TRUE(skity::sw_accel::FillGradientSpans(
         p, BlendMode::kSrc, reinterpret_cast<uint8_t*>(bitmap.data()), kW * 4,
-        kW, kH, spans.data(), spans.size()));
+        kW, kH, spans.data(), spans.size(), false));
     std::vector<uint32_t> expect(kW * kH, 0xdeadbeefu);
     for (const Span& span : spans) {
       if (span.y < 0 || span.y >= kH || span.x >= kW || span.len <= 0) {
@@ -904,7 +977,7 @@ TEST(SWAccel, GradientConicalMatchesScalarReference) {
     }
     ASSERT_TRUE(skity::sw_accel::FillGradientSpans(
         p, BlendMode::kSrc, reinterpret_cast<uint8_t*>(bitmap.data()), kW * 4,
-        kW, kH, spans.data(), spans.size()));
+        kW, kH, spans.data(), spans.size(), false));
     std::vector<uint32_t> expect(kW * kH, 0xdeadbeefu);
     for (const Span& span : spans) {
       if (span.y < 0 || span.y >= kH || span.x >= kW || span.len <= 0) {
@@ -982,7 +1055,7 @@ TEST(SWAccel, GradientStagedModesBlendOwnFetch) {
     std::vector<uint32_t> fetched(kW * kH);
     ASSERT_TRUE(skity::sw_accel::FillGradientSpans(
         p, BlendMode::kSrc, reinterpret_cast<uint8_t*>(fetched.data()), kW * 4,
-        kW, kH, spans.data(), spans.size()));
+        kW, kH, spans.data(), spans.size(), false));
 
     for (BlendMode mode : modes) {
       const uint8_t mode_cover =
@@ -998,7 +1071,7 @@ TEST(SWAccel, GradientStagedModesBlendOwnFetch) {
       const std::vector<uint32_t> dst = actual;
       ASSERT_TRUE(skity::sw_accel::FillGradientSpans(
           p, mode, reinterpret_cast<uint8_t*>(actual.data()), kW * 4, kW, kH,
-          mode_spans.data(), mode_spans.size()));
+          mode_spans.data(), mode_spans.size(), false));
       const int32_t tolerance = mode == BlendMode::kSoftLight ? 2
                                 : mode >= BlendMode::kOverlay ? 1
                                                               : 0;
@@ -1178,7 +1251,7 @@ TEST(SWAccel, GradientLUTCacheKeysOnStopTableOnly) {
     }
     ASSERT_TRUE(skity::sw_accel::FillGradientSpans(
         p, BlendMode::kSrc, reinterpret_cast<uint8_t*>(bitmap.data()), kW * 4,
-        kW, kH, spans.data(), spans.size()));
+        kW, kH, spans.data(), spans.size(), false));
     for (int32_t y = 0; y < kH; y++) {
       for (int32_t x = 0; x < kW; x++) {
         const uint32_t expect = GradientWordRef(*g, x, y, 255);
@@ -1210,7 +1283,7 @@ TEST(SWAccel, GradientLUTCacheKeysOnStopTableOnly) {
       }
       ASSERT_TRUE(skity::sw_accel::FillGradientSpans(
           p, BlendMode::kSrc, reinterpret_cast<uint8_t*>(bitmap.data()), kW * 4,
-          kW, kH, spans.data(), spans.size()));
+          kW, kH, spans.data(), spans.size(), false));
       for (int32_t y = 0; y < kH; y++) {
         for (int32_t x = 0; x < kW; x++) {
           const uint32_t expect = GradientWordRef(g, x, y, 255);
@@ -1664,7 +1737,7 @@ TEST(SWAccel, MaskRectMatchesScalarChain) {
       ASSERT_TRUE(skity::sw_accel::BlendMaskRect(
           mode, 0xff204060u, global_alpha,
           reinterpret_cast<uint8_t*>(actual.data()), kMaskW * 4, kMaskW, kMaskH,
-          0, 0, mode_mask.data(), kMaskW, kMaskW, kMaskH));
+          0, 0, mode_mask.data(), kMaskW, kMaskW, kMaskH, false));
       for (size_t i = 0; i < expect.size(); i++) {
         ASSERT_EQ(expect[i], actual[i])
             << "mode " << static_cast<int>(mode) << " alpha "
@@ -1687,7 +1760,7 @@ TEST(SWAccel, MaskRectMatchesScalarChain) {
   ASSERT_TRUE(skity::sw_accel::BlendMaskRect(
       skity::BlendMode::kSrcOver, 0xff204060u, 200,
       reinterpret_cast<uint8_t*>(actual.data()), kWidth * 4, kWidth, kHeight,
-      -4, -2, mask.data(), kMaskW, kMaskW, kMaskH));
+      -4, -2, mask.data(), kMaskW, kMaskW, kMaskH, false));
   for (size_t i = 0; i < expect.size(); i++) {
     ASSERT_EQ(expect[i], actual[i]) << "clipped pixel " << i;
   }
@@ -1817,9 +1890,9 @@ TEST(SWAccel, SolidPartialCoverageAllModesMatchScalar) {
         }
       }
 
-      ASSERT_TRUE(FillSolidSpans(mode, src_pm,
-                                 reinterpret_cast<uint8_t*>(actual.data()),
-                                 kW * 4, kW, kH, spans.data(), spans.size()))
+      ASSERT_TRUE(FillSolidSpans(
+          mode, src_pm, reinterpret_cast<uint8_t*>(actual.data()), kW * 4, kW,
+          kH, spans.data(), spans.size(), false))
           << "mode " << m;
       for (size_t i = 0; i < expect.size(); i++) {
         if (tol == 0) {
@@ -1852,32 +1925,36 @@ TEST(SWAccel, MaskRectAllModesMatchScalar) {
   for (int m = 0; m <= static_cast<int>(BlendMode::kLastMode); m++) {
     const auto mode = static_cast<BlendMode>(m);
     const int32_t tol = mode == BlendMode::kSoftLight ? 1 : 0;
-    for (uint8_t global_alpha : {255, 128}) {
-      std::vector<uint32_t> expect(kMaskW * kMaskH);
-      for (auto& px : expect) {
-        px = RandomColor(state);
-      }
-      std::vector<uint32_t> actual = expect;
-      skity::BlendGlyphMaskRect(mask.data(), kMaskW, 0, 0, kMaskW, kMaskH,
-                                reinterpret_cast<uint8_t*>(expect.data()),
-                                kMaskW * 4, kMaskW, kMaskH, 0xc0204060u,
-                                global_alpha, mode);
-      ASSERT_TRUE(skity::sw_accel::BlendMaskRect(
-          mode, 0xc0204060u, global_alpha,
-          reinterpret_cast<uint8_t*>(actual.data()), kMaskW * 4, kMaskW, kMaskH,
-          0, 0, mask.data(), kMaskW, kMaskW, kMaskH))
-          << "mode " << m;
-      for (size_t i = 0; i < expect.size(); i++) {
-        if (tol == 0) {
-          ASSERT_EQ(expect[i], actual[i])
-              << "mode " << m << " alpha " << static_cast<int>(global_alpha)
-              << " pixel " << i;
-        } else {
-          for (int shift = 0; shift < 32; shift += 8) {
-            const int32_t d =
-                static_cast<int32_t>((actual[i] >> shift) & 0xff) -
-                static_cast<int32_t>((expect[i] >> shift) & 0xff);
-            ASSERT_LE(std::abs(d), tol) << "mode " << m << " pixel " << i;
+    for (bool bgra : {false, true}) {
+      for (uint8_t global_alpha : {255, 128}) {
+        std::vector<uint32_t> expect(kMaskW * kMaskH);
+        for (auto& px : expect) {
+          // RandomColor emits premul-legal PMColor words; read as the
+          // destination layout selected by the arm.
+          px = RandomColor(state);
+        }
+        std::vector<uint32_t> actual = expect;
+        skity::BlendGlyphMaskRect(mask.data(), kMaskW, 0, 0, kMaskW, kMaskH,
+                                  reinterpret_cast<uint8_t*>(expect.data()),
+                                  kMaskW * 4, kMaskW, kMaskH, 0xc0204060u,
+                                  global_alpha, mode, bgra);
+        ASSERT_TRUE(skity::sw_accel::BlendMaskRect(
+            mode, 0xc0204060u, global_alpha,
+            reinterpret_cast<uint8_t*>(actual.data()), kMaskW * 4, kMaskW,
+            kMaskH, 0, 0, mask.data(), kMaskW, kMaskW, kMaskH, bgra))
+            << "mode " << m;
+        for (size_t i = 0; i < expect.size(); i++) {
+          if (tol == 0) {
+            ASSERT_EQ(expect[i], actual[i])
+                << "mode " << m << " alpha " << static_cast<int>(global_alpha)
+                << " pixel " << i;
+          } else {
+            for (int shift = 0; shift < 32; shift += 8) {
+              const int32_t d =
+                  static_cast<int32_t>((actual[i] >> shift) & 0xff) -
+                  static_cast<int32_t>((expect[i] >> shift) & 0xff);
+              ASSERT_LE(std::abs(d), tol) << "mode " << m << " pixel " << i;
+            }
           }
         }
       }
@@ -1927,7 +2004,7 @@ TEST(SWAccel, GradientPartialCoverageAllModesMatchScalar) {
   }
   ASSERT_TRUE(skity::sw_accel::FillGradientSpans(
       p, BlendMode::kSrc, reinterpret_cast<uint8_t*>(fetched.data()), kW * 4,
-      kW, kH, full_spans.data(), full_spans.size()));
+      kW, kH, full_spans.data(), full_spans.size(), false));
 
   for (BlendMode mode : modes) {
     const int32_t tol = mode >= BlendMode::kOverlay ? 1 : 0;
@@ -1949,7 +2026,7 @@ TEST(SWAccel, GradientPartialCoverageAllModesMatchScalar) {
     }
     ASSERT_TRUE(skity::sw_accel::FillGradientSpans(
         p, mode, reinterpret_cast<uint8_t*>(actual.data()), kW * 4, kW, kH,
-        spans.data(), spans.size()))
+        spans.data(), spans.size(), false))
         << "mode " << static_cast<int>(mode);
     for (size_t i = 0; i < expect.size(); i++) {
       for (int shift = 0; shift < 32; shift += 8) {
@@ -2080,6 +2157,185 @@ TEST(SWAccel, ImageAllModesAndBlit1To1MatchScalar) {
   }
 }
 
+// The whole image chain is lane-order invariant: a BGRA texture on a BGRA
+// destination, and an RGBA texture on a BGRA destination (the fetch-swap
+// path), must both produce the R/B-swapped words of the RGBA-on-RGBA
+// baseline for every mode.
+TEST(SWAccel, ImageBGRAOrdersMatchRGBABaseline) {
+  constexpr uint32_t kTw = 13;
+  constexpr uint32_t kTh = 11;
+  skity::Bitmap tex_rgba(kTw, kTh, skity::AlphaType::kPremul_AlphaType,
+                         skity::ColorType::kRGBA);
+  skity::Bitmap tex_bgra(kTw, kTh, skity::AlphaType::kPremul_AlphaType,
+                         skity::ColorType::kBGRA);
+  uint32_t state = 0x9e3779b1u;
+  for (uint32_t y = 0; y < kTh; y++) {
+    for (uint32_t x = 0; x < kTw; x++) {
+      const uint32_t h = NextRandom(state);
+      const uint32_t a = ((x * 7 + y * 5) % 8) * 36;
+      const skity::Color c = skity::ColorSetARGB(
+          a, h % (a + 1), (h >> 8) % (a + 1), (h >> 16) % (a + 1));
+      tex_rgba.SetPixel(x, y, c);
+      tex_bgra.SetPixel(x, y, c);
+    }
+  }
+
+  const float m[6] = {0.11f, 0.02f, -0.1f, -0.015f, 0.13f, -0.05f};
+  const std::vector<Span> spans = {
+      {2, 1, 30, 255}, {3, 2, 25, 128}, {0, 0, 40, 255},
+      {1, 3, 38, 64},  {4, 5, 3, 200},  {0, 6, 40, 0},
+  };
+  const BlendMode modes[] = {
+      BlendMode::kClear,      BlendMode::kSrc,      BlendMode::kDst,
+      BlendMode::kSrcOver,    BlendMode::kDstOver,  BlendMode::kSrcIn,
+      BlendMode::kPlus,       BlendMode::kModulate, BlendMode::kScreen,
+      BlendMode::kOverlay,    BlendMode::kMultiply, BlendMode::kHue,
+      BlendMode::kSaturation, BlendMode::kColor,    BlendMode::kLuminosity,
+  };
+  for (skity::FilterMode filter :
+       {skity::FilterMode::kNearest, skity::FilterMode::kLinear}) {
+    for (uint8_t ga : {255, 128}) {
+      for (BlendMode mode : modes) {
+        std::vector<uint32_t> base(kWidth * kHeight);
+        for (auto& px : base) {
+          px = RandomColor(state);
+        }
+        auto run = [&](skity::Bitmap* tex, int32_t tex_bgra_flag,
+                       int32_t dst_bgra_flag, std::vector<uint32_t> words) {
+          auto params = MakeImageParams(tex, m, skity::TileMode::kClamp,
+                                        skity::TileMode::kRepeat, filter, ga);
+          params.tex_bgra = tex_bgra_flag;
+          params.dst_bgra = dst_bgra_flag;
+          EXPECT_TRUE(skity::sw_accel::FillImageSpans(
+              params, mode, reinterpret_cast<uint8_t*>(words.data()),
+              kWidth * 4, kWidth, kHeight, spans.data(), spans.size()));
+          return words;
+        };
+        const std::vector<uint32_t> rgba_base = run(&tex_rgba, 0, 0, base);
+        const std::vector<uint32_t> bgra_matched = run(&tex_bgra, 1, 1, [&] {
+          std::vector<uint32_t> v(base.size());
+          for (size_t i = 0; i < v.size(); i++) {
+            v[i] = skity::PMColorSwapRB(base[i]);
+          }
+          return v;
+        }());
+        const std::vector<uint32_t> bgra_mixed = run(&tex_rgba, 0, 1, [&] {
+          std::vector<uint32_t> v(base.size());
+          for (size_t i = 0; i < v.size(); i++) {
+            v[i] = skity::PMColorSwapRB(base[i]);
+          }
+          return v;
+        }());
+        const int32_t tol = mode == BlendMode::kSoftLight ? 2
+                            : mode >= BlendMode::kOverlay ? 1
+                                                          : 0;
+        for (size_t i = 0; i < base.size(); i++) {
+          const uint32_t expect = skity::PMColorSwapRB(rgba_base[i]);
+          for (const std::vector<uint32_t>* out :
+               {&bgra_matched, &bgra_mixed}) {
+            for (int shift = 0; shift < 32; shift += 8) {
+              const int32_t d =
+                  static_cast<int32_t>(((*out)[i] >> shift) & 0xff) -
+                  static_cast<int32_t>((expect >> shift) & 0xff);
+              ASSERT_LE(std::abs(d), tol)
+                  << "mode " << static_cast<int>(mode) << " pixel " << i;
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+// A kBGRA gradient LUT blends to the R/B-swapped words of the kRGBA run for
+// every mode (the kernels are lane-agnostic, the LUT carries the order).
+TEST(SWAccel, GradientBGRAMatchesRGBASwapped) {
+  constexpr int32_t kW = 64;
+  constexpr int32_t kH = 8;
+  const float colors[8] = {0.05f, 0.62f, 0.91f, 1.f, 0.80f, 0.15f, 0.30f, 1.f};
+  const float segs[2] = {0.f, 0.5f};
+  const float sege[2] = {0.5f, 1.f};
+  const std::vector<Span> spans = {
+      {0, 0, 64, 255}, {4, 1, 56, 128}, {8, 2, 48, 200}, {0, 3, 64, 0},
+      {2, 4, 60, 255}, {6, 5, 50, 64},  {1, 6, 62, 254}, {3, 7, 58, 1},
+  };
+  const BlendMode modes[] = {
+      BlendMode::kClear,   BlendMode::kSrc,      BlendMode::kSrcOver,
+      BlendMode::kSrcIn,   BlendMode::kPlus,     BlendMode::kModulate,
+      BlendMode::kOverlay, BlendMode::kMultiply, BlendMode::kHue,
+      BlendMode::kColor,
+  };
+
+  uint32_t lut_rgba[512];
+  uint32_t lut_bgra[512];
+  for (int flag = 0; flag < 2; flag++) {
+    skity::sw_accel::GradientParams p{};
+    p.type = 0;
+    p.tile_mode = static_cast<int32_t>(skity::TileMode::kClamp);
+    p.global_alpha = 255;
+    p.m00 = 0.09f;
+    p.m01 = 0.013f;
+    p.m02 = -0.35f;
+    p.use_offsets = false;
+    p.color_count = 2;
+    p.seg_start = segs;
+    p.seg_end = sege;
+    p.colors = colors;
+    p.lut_bgra = flag;
+    ASSERT_TRUE(
+        skity::sw_accel::BuildGradientLUT(p, flag ? lut_bgra : lut_rgba));
+  }
+  for (int32_t i = 0; i < 512; i++) {
+    ASSERT_EQ(lut_bgra[i], skity::PMColorSwapRB(lut_rgba[i]));
+  }
+
+  for (BlendMode mode : modes) {
+    skity::sw_accel::GradientParams p{};
+    p.type = 0;
+    p.tile_mode = static_cast<int32_t>(skity::TileMode::kClamp);
+    p.global_alpha = 255;
+    p.m00 = 0.09f;
+    p.m01 = 0.013f;
+    p.m02 = -0.35f;
+    p.use_offsets = false;
+    p.color_count = 2;
+    p.seg_start = segs;
+    p.seg_end = sege;
+    p.colors = colors;
+    p.lut_entries = 512;
+
+    std::vector<uint32_t> base(kW * kH);
+    uint32_t state = 0x1b873593u;
+    for (auto& px : base) {
+      px = RandomColor(state);
+    }
+    auto run = [&](int32_t lut_bgra_flag, std::vector<uint32_t> words) {
+      p.lut_bgra = lut_bgra_flag;
+      p.lut = lut_bgra_flag ? lut_bgra : lut_rgba;
+      EXPECT_TRUE(skity::sw_accel::FillGradientSpans(
+          p, mode, reinterpret_cast<uint8_t*>(words.data()), kW * 4, kW, kH,
+          spans.data(), spans.size(), lut_bgra_flag != 0));
+      return words;
+    };
+    const std::vector<uint32_t> rgba_base = run(0, base);
+    std::vector<uint32_t> bgra_dst(base.size());
+    for (size_t i = 0; i < base.size(); i++) {
+      bgra_dst[i] = skity::PMColorSwapRB(base[i]);
+    }
+    const std::vector<uint32_t> bgra_out = run(1, std::move(bgra_dst));
+    const int32_t tol = mode >= BlendMode::kOverlay ? 1 : 0;
+    for (size_t i = 0; i < base.size(); i++) {
+      const uint32_t expect = skity::PMColorSwapRB(rgba_base[i]);
+      for (int shift = 0; shift < 32; shift += 8) {
+        const int32_t d = static_cast<int32_t>((bgra_out[i] >> shift) & 0xff) -
+                          static_cast<int32_t>((expect >> shift) & 0xff);
+        ASSERT_LE(std::abs(d), tol)
+            << "mode " << static_cast<int>(mode) << " pixel " << i;
+      }
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------
 // #3: ColorFilter acceleration (Solid / Gradient / Image, immediate + DL)
 // ---------------------------------------------------------------------------
@@ -2202,33 +2458,46 @@ TEST(SWAccel, ColorFilterCanvasAccelMatchesLegacy) {
   DrawColorFilterScene(recorder.GetRecordingCanvas());
   auto dl = recorder.FinishRecording();
 
-  skity::sw_accel::SetEnabled(false);
   skity::Bitmap legacy(kW, kH, skity::AlphaType::kPremul_AlphaType);
-  auto legacy_canvas = skity::Canvas::MakeSoftwareCanvas(&legacy);
-  dl->Draw(legacy_canvas.get());
-  skity::sw_accel::SetEnabled(true);
-
   skity::Bitmap accel(kW, kH, skity::AlphaType::kPremul_AlphaType);
-  auto accel_canvas = skity::Canvas::MakeSoftwareCanvas(&accel);
-  dl->Draw(accel_canvas.get());
+  skity::Bitmap legacy_bgra(kW, kH, skity::AlphaType::kPremul_AlphaType,
+                            skity::ColorType::kBGRA);
+  skity::Bitmap accel_bgra(kW, kH, skity::AlphaType::kPremul_AlphaType,
+                           skity::ColorType::kBGRA);
+  auto replay = [&](skity::Bitmap* bitmap, bool accel_enabled) {
+    skity::sw_accel::SetEnabled(accel_enabled);
+    auto canvas = skity::Canvas::MakeSoftwareCanvas(bitmap);
+    dl->Draw(canvas.get());
+  };
+  replay(&legacy, false);
+  replay(&accel, true);
+  // The same scene on a kBGRA surface: the accelerated replay must match the
+  // legacy scalar replay (gradients keep the LUT tolerance).
+  replay(&legacy_bgra, false);
+  replay(&accel_bgra, true);
 
-  const uint32_t* lp = reinterpret_cast<const uint32_t*>(legacy.GetPixelAddr());
-  const uint32_t* ap = reinterpret_cast<const uint32_t*>(accel.GetPixelAddr());
-  for (int32_t y = 0; y < kH; y++) {
-    for (int32_t x = 0; x < kW; x++) {
-      const size_t i = static_cast<size_t>(y) * kW + x;
-      // Top 56 rows are Solid + Image (bit-exact); bottom gradient rows allow
-      // the standard 512-entry LUT tolerance (<= 4 per channel).
-      const int32_t tol = y >= 58 ? 4 : 0;
-      for (int shift = 0; shift < 32; shift += 8) {
-        const int32_t d = static_cast<int32_t>((ap[i] >> shift) & 0xff) -
-                          static_cast<int32_t>((lp[i] >> shift) & 0xff);
-        ASSERT_LE(std::abs(d), tol)
-            << "pixel (" << x << ", " << y << ") legacy=" << std::hex << lp[i]
-            << " accel=" << ap[i];
+  const auto compare = [&](const skity::Bitmap& ref, const skity::Bitmap& out,
+                           const char* what) {
+    const uint32_t* lp = reinterpret_cast<const uint32_t*>(ref.GetPixelAddr());
+    const uint32_t* ap = reinterpret_cast<const uint32_t*>(out.GetPixelAddr());
+    for (int32_t y = 0; y < kH; y++) {
+      for (int32_t x = 0; x < kW; x++) {
+        const size_t i = static_cast<size_t>(y) * kW + x;
+        // Top 56 rows are Solid + Image (bit-exact); bottom gradient rows
+        // allow the standard 512-entry LUT tolerance (<= 4 per channel).
+        const int32_t tol = y >= 58 ? 4 : 0;
+        for (int shift = 0; shift < 32; shift += 8) {
+          const int32_t d = static_cast<int32_t>((ap[i] >> shift) & 0xff) -
+                            static_cast<int32_t>((lp[i] >> shift) & 0xff);
+          ASSERT_LE(std::abs(d), tol)
+              << what << " pixel (" << x << ", " << y << ") legacy=" << std::hex
+              << lp[i] << " accel=" << ap[i];
+        }
       }
     }
-  }
+  };
+  compare(legacy, accel, "RGBA");
+  compare(legacy_bgra, accel_bgra, "BGRA");
 }
 
 // ---------------------------------------------------------------------------
@@ -2375,7 +2644,7 @@ TEST(SWAccel, CoverageOpsAndSolidBlitterMatchScalar) {
     std::vector<uint32_t> rect_ref = base_px;
     ASSERT_TRUE(skity::sw_accel::FillSolidRect(
         mode, src_pm, reinterpret_cast<uint8_t*>(rect_dst.data()), kW * 4, kW,
-        kH, 3, 2, 41, 7));
+        kH, 3, 2, 41, 7, false));
     for (int32_t y = 2; y < 9; y++) {
       for (int32_t x = 3; x < 44; x++) {
         uint32_t& d = rect_ref[static_cast<size_t>(y) * kW + x];
@@ -2390,7 +2659,7 @@ TEST(SWAccel, CoverageOpsAndSolidBlitterMatchScalar) {
     skity::sw_accel::SolidBlitter blitter;
     ASSERT_TRUE(skity::sw_accel::InitSolidBlitter(
         mode, src_pm, reinterpret_cast<uint8_t*>(blit_dst.data()), kW * 4, kW,
-        kH, &blitter));
+        kH, false, &blitter));
     skity::sw_accel::BlitSolidSpan(blitter, 5, 1, 33, 137);
     skity::sw_accel::BlitSolidMaskRow(blitter, 2, 4, mask_row.data() + 2, 47);
     for (int32_t x = 5; x < 38; x++) {
@@ -2518,6 +2787,22 @@ TEST(SWAccel, RowDirectAndRectFastPathMatchLegacy) {
   for (size_t i = 0; i < bytes; i++) {
     ASSERT_EQ(lp[i], ap[i]) << "mismatch at byte " << i << " (pixel " << (i / 4)
                             << ", channel " << (i % 4) << ")";
+  }
+
+  // The whole scene on a kBGRA surface: row-direct solid, rect fast path,
+  // clip composition and glyph masks must all stay byte-identical to the
+  // legacy scalar replay.
+  skity::Bitmap legacy_bgra(kW, kH, skity::AlphaType::kPremul_AlphaType,
+                            skity::ColorType::kBGRA);
+  skity::Bitmap accel_bgra(kW, kH, skity::AlphaType::kPremul_AlphaType,
+                           skity::ColorType::kBGRA);
+  render_scene(false, &legacy_bgra);
+  render_scene(true, &accel_bgra);
+  const uint8_t* lbp = legacy_bgra.GetPixelAddr();
+  const uint8_t* abp = accel_bgra.GetPixelAddr();
+  for (size_t i = 0; i < bytes; i++) {
+    ASSERT_EQ(lbp[i], abp[i]) << "BGRA mismatch at byte " << i << " (pixel "
+                              << (i / 4) << ", channel " << (i % 4) << ")";
   }
 }
 

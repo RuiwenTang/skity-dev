@@ -59,9 +59,9 @@ SW_ACCEL_API bool IsEnabled();
 // Fills a span list into a premul destination with a constant premul color,
 // applying each span's coverage exactly like the legacy SolidColorBrush
 // path (coverage folded into src via MulDiv255Round rounding, then the
-// blend mode). The destination must be ColorType::kRGBA (memory bytes
-// [R, G, B, A], little-endian u32 0xAABBGGRR); src_pm is a PMColor word
-// (0xAARRGGBB).
+// blend mode). The destination must be ColorType::kRGBA or kBGRA
+// (little-endian u32 0xAABBGGRR / 0xAARRGGBB, selected by dst_bgra);
+// src_pm is a PMColor word (0xAARRGGBB).
 // Spans are clamped to [0, width) x [0, height) like SWSpanBrush::Brush.
 //
 // Supported modes today: every Porter-Duff coeff mode (kClear through
@@ -72,14 +72,15 @@ SW_ACCEL_API bool IsEnabled();
 // case the caller must use the legacy brush path.
 bool FillSolidSpans(BlendMode mode, uint32_t src_pm, uint8_t* dst_base,
                     size_t row_bytes, int32_t width, int32_t height,
-                    const Span* spans, size_t span_count);
+                    const Span* spans, size_t span_count, bool dst_bgra);
 
 // Fills an integer pixel rectangle [x, x+width) x [y, y+height) at full
 // coverage (255), clipping to [0, dst_width) x [0, dst_height). Avoids Span
 // list materialization for axis-aligned DrawRect / DrawPaint fast paths.
 bool FillSolidRect(BlendMode mode, uint32_t src_pm, uint8_t* dst_base,
                    size_t row_bytes, int32_t dst_width, int32_t dst_height,
-                   int32_t x, int32_t y, int32_t width, int32_t height);
+                   int32_t x, int32_t y, int32_t width, int32_t height,
+                   bool dst_bgra);
 
 // Pre-resolved dispatch state for row-direct solid blitting: initialized once
 // per draw so per-row / per-run callbacks invoke the SIMD kernels directly
@@ -97,6 +98,9 @@ struct SolidBlitter {
   int32_t dst_width = 0;
   int32_t dst_height = 0;
   uint32_t src_pm = 0;
+  // src_pm expanded into the destination's memory word order once.
+  uint32_t src_word = 0;
+  bool bgra = false;
   BlendMode mode = BlendMode::kSrcOver;
   RunFn run_kernel = nullptr;
   CoverFn src_over_cover = nullptr;
@@ -107,11 +111,11 @@ struct SolidBlitter {
   bool is_noop = false;
 };
 
-// Initializes a SolidBlitter for a premul kRGBA destination surface. Returns
-// false when the accelerator is unavailable or mode is unsupported.
+// Initializes a SolidBlitter for a premul kRGBA/kBGRA destination surface.
+// Returns false when the accelerator is unavailable or mode is unsupported.
 bool InitSolidBlitter(BlendMode mode, uint32_t src_pm, uint8_t* dst_base,
                       size_t row_bytes, int32_t dst_width, int32_t dst_height,
-                      SolidBlitter* out);
+                      bool dst_bgra, SolidBlitter* out);
 
 // Blends one constant-coverage horizontal span [x, x+len) on row y using a
 // pre-initialized SolidBlitter (clips x/y against destination bounds).
@@ -169,6 +173,10 @@ struct GradientParams {
   float m10, m11, m12;
   // skity::TileMode value (kClamp / kRepeat / kMirror / kDecal).
   int32_t tile_mode;
+  // Word order of the lut entries: 0 = kRGBA memory words (0xAABBGGRR),
+  // 1 = kBGRA memory words (0xAARRGGBB). Must match the destination surface;
+  // part of the LUT cache identity.
+  int32_t lut_bgra = 0;
   // Paint alpha (255 * paint.GetAlphaF(), the GPU's gradient_info.
   // global_alpha uniform). The kernels fold it into the fetched LUT color
   // with MulDiv255Round rounding, exactly like the scalar brush; it is
@@ -265,7 +273,8 @@ const uint32_t* AcquireGradientLUT(const GradientParams& params);
 // use the legacy brush path.
 bool FillGradientSpans(const GradientParams& params, BlendMode mode,
                        uint8_t* dst_base, size_t row_bytes, int32_t width,
-                       int32_t height, const Span* spans, size_t span_count);
+                       int32_t height, const Span* spans, size_t span_count,
+                       bool dst_bgra);
 
 // Returns true when FillGradientSpans supports the blend mode (every mode:
 // fused kSrc/kSrcOver, variable-src engines for the rest, scalar HSL).
@@ -329,6 +338,12 @@ struct ImageParams {
   // Optional color filter applied after the paint-alpha fold and before
   // blending into the destination.
   ColorFilterParams color_filter = {};
+  // Word orders: tex_bgra describes the texture memory (0 = kRGBA bytes
+  // [R, G, B, A] / 0xAABBGGRR, 1 = kBGRA bytes [B, G, R, A] /
+  // 0xAARRGGBB), dst_bgra the destination surface. Mismatched orders swap
+  // R/B during the fetch (the 1:1 memcpy fast path requires a match).
+  int32_t tex_bgra = 0;
+  int32_t dst_bgra = 0;
 };
 
 // Returns true when FillImageSpans supports the blend mode (every mode:
@@ -365,7 +380,7 @@ bool BlendMaskRect(BlendMode mode, uint32_t src_pm, uint8_t global_alpha,
                    uint8_t* dst_base, size_t row_bytes, int32_t dst_width,
                    int32_t dst_height, int32_t x, int32_t y,
                    const uint8_t* mask, size_t mask_stride, int32_t width,
-                   int32_t height);
+                   int32_t height, bool dst_bgra);
 
 // Separable 4-byte-per-pixel StackBlur (RGBA or BGRA, premul or unpremul -
 // every byte channel runs identical arithmetic, bit-exact with SWStackBlur).

@@ -18,6 +18,10 @@ class SWRenderTarget {
         pixel_addr_(bitmap && !bitmap->read_only_ ? bitmap->GetPixelAddr()
                                                   : nullptr) {}
 
+  static bool IsWritable(const Bitmap* bitmap) {
+    return bitmap != nullptr && !bitmap->read_only_;
+  }
+
   // blend pixel with premultiplied color
   void BlendPixel(uint32_t x, uint32_t y, Color color,
                   BlendMode blend = BlendMode::kDefault,
@@ -46,13 +50,14 @@ class SWRenderTarget {
 // form (algebraically identical), every other mode blends at full source
 // then interpolates the result with the destination. The accelerated
 // BlendMaskRect must match it; the rect must already be clipped to the
-// surface, and the surface must be premul ColorType::kRGBA (the caller
-// gates eligibility).
+// surface, and the surface must be premul ColorType::kRGBA or kBGRA (the
+// caller gates eligibility; dst_bgra selects the memory word order).
 void BlendGlyphMaskRect(const uint8_t* mask, size_t mask_stride, int32_t x,
                         int32_t y, int32_t width, int32_t height,
                         uint8_t* dst_base, size_t row_bytes, int32_t dst_width,
                         int32_t dst_height, PMColor src_pm,
-                        uint8_t global_alpha, BlendMode blend);
+                        uint8_t global_alpha, BlendMode blend,
+                        bool dst_bgra = false);
 
 }  // namespace skity
 

@@ -54,6 +54,10 @@ HWY_EXPORT(SolidRunHueKernel);
 HWY_EXPORT(SolidRunSaturationKernel);
 HWY_EXPORT(SolidRunColorKernel);
 HWY_EXPORT(SolidRunLuminosityKernel);
+HWY_EXPORT(SolidRunHueKernelBGRA);
+HWY_EXPORT(SolidRunSaturationKernelBGRA);
+HWY_EXPORT(SolidRunColorKernelBGRA);
+HWY_EXPORT(SolidRunLuminosityKernelBGRA);
 
 HWY_EXPORT(GradientRunLinearSrcKernel);
 HWY_EXPORT(GradientRunRadialSrcKernel);
@@ -167,7 +171,7 @@ using VariableCoverKernelFn = void (*)(uint8_t*, const uint8_t*, size_t,
                                        uint32_t);
 using ApplyCoverFn = void (*)(uint8_t*, const uint8_t*, size_t, uint32_t);
 using PrepareBlitRowFn = void (*)(uint8_t*, const uint8_t*, size_t, bool,
-                                  uint32_t);
+                                  uint32_t, uint32_t);
 using ApplyMaskFn = void (*)(uint8_t*, const uint8_t*, const uint8_t*, size_t);
 
 VariableKernelFn SelectVariableKernel(BlendMode mode) {
@@ -249,7 +253,7 @@ MaskKernelFn SelectMaskKernel(BlendMode mode) {
   return nullptr;
 }
 
-RunKernelFn SelectRunKernel(BlendMode mode) {
+RunKernelFn SelectRunKernel(BlendMode mode, bool dst_bgra) {
   switch (mode) {
     case BlendMode::kClear:
       return HWY_DYNAMIC_DISPATCH(SolidRunClearKernel);
@@ -302,29 +306,46 @@ RunKernelFn SelectRunKernel(BlendMode mode) {
     case BlendMode::kMultiply:
       return HWY_DYNAMIC_DISPATCH(SolidRunMultiplyKernel);
     case BlendMode::kHue:
-      return HWY_DYNAMIC_DISPATCH(SolidRunHueKernel);
+      return dst_bgra ? HWY_DYNAMIC_DISPATCH(SolidRunHueKernelBGRA)
+                      : HWY_DYNAMIC_DISPATCH(SolidRunHueKernel);
     case BlendMode::kSaturation:
-      return HWY_DYNAMIC_DISPATCH(SolidRunSaturationKernel);
+      return dst_bgra ? HWY_DYNAMIC_DISPATCH(SolidRunSaturationKernelBGRA)
+                      : HWY_DYNAMIC_DISPATCH(SolidRunSaturationKernel);
     case BlendMode::kColor:
-      return HWY_DYNAMIC_DISPATCH(SolidRunColorKernel);
+      return dst_bgra ? HWY_DYNAMIC_DISPATCH(SolidRunColorKernelBGRA)
+                      : HWY_DYNAMIC_DISPATCH(SolidRunColorKernel);
     case BlendMode::kLuminosity:
-      return HWY_DYNAMIC_DISPATCH(SolidRunLuminosityKernel);
+      return dst_bgra ? HWY_DYNAMIC_DISPATCH(SolidRunLuminosityKernelBGRA)
+                      : HWY_DYNAMIC_DISPATCH(SolidRunLuminosityKernel);
     default:
       return nullptr;
   }
 }
 
+// A PMColor word (0xAARRGGBB) as a memory word of the destination layout:
+// kBGRA memory already IS the PMColor layout, kRGBA needs the R/B swap.
+inline uint32_t PMColorToMemWord(uint32_t pm, bool dst_bgra) {
+  return dst_bgra ? pm : PMColorSwapRB(pm);
+}
+
+// The memory word of either layout into the PMColor convention.
+inline uint32_t MemWordToPMColor(uint32_t word, bool dst_bgra) {
+  return dst_bgra ? word : PMColorSwapRB(word);
+}
+
 // Scalar reference of the legacy solid path: fold coverage into src, then
-// the real PorterDuffBlend. Takes and returns memory words (0xAABBGGRR,
-// ColorType::kRGBA); used by Validate() to check the dispatched kernels.
+// the real PorterDuffBlend. Takes and returns memory words of the given
+// layout (kRGBA 0xAABBGGRR / kBGRA 0xAARRGGBB); used by Validate() to check
+// the dispatched kernels.
 uint32_t ReferenceBlend(BlendMode mode, uint32_t src_pm, uint32_t dst_mem,
-                        uint8_t cover) {
+                        uint8_t cover, bool dst_bgra) {
   // The write-side chain: blend the full color, then interpolate the result
   // with the destination (ApplyCoverage) - what the scalar BlendPixel and
   // the SrcOver cover kernel both implement.
-  return PMColorSwapRB(
-      ApplyCoverage(PorterDuffBlend(src_pm, PMColorSwapRB(dst_mem), mode),
-                    PMColorSwapRB(dst_mem), cover));
+  const uint32_t d_pm = MemWordToPMColor(dst_mem, dst_bgra);
+  return PMColorToMemWord(
+      ApplyCoverage(PorterDuffBlend(src_pm, d_pm, mode), d_pm, cover),
+      dst_bgra);
 }
 
 // Scalar mirror of the legacy gradient chain (GradientColorBrush::
@@ -599,24 +620,28 @@ uint32_t ReferenceImageColor(const ImageParams& p, int32_t x, int32_t y) {
 // Coverage fold + real PorterDuffBlend over memory words, mirroring the
 // legacy brush -> BlendPixelH boundary.
 uint32_t ReferenceImageBlend(BlendMode mode, uint32_t src_mem, uint32_t dst_mem,
-                             uint8_t ga, uint8_t cover) {
+                             uint8_t ga, uint8_t cover, bool dst_bgra) {
   // The kernel chain: paint alpha folds into the color (MulDiv255Round),
   // the blend runs at full coverage, and the span cover interpolates the
   // result with the destination (write-side).
-  const uint32_t src_pm = PMColorSwapRB(src_mem);
+  const uint32_t src_pm = MemWordToPMColor(src_mem, dst_bgra);
   const uint32_t src =
       ga == 255 ? src_pm : PMColorMul(src_pm, ColorSetARGB(ga, ga, ga, ga));
-  return PMColorSwapRB(
-      ApplyCoverage(PorterDuffBlend(src, PMColorSwapRB(dst_mem), mode),
-                    PMColorSwapRB(dst_mem), cover));
+  return PMColorToMemWord(
+      ApplyCoverage(
+          PorterDuffBlend(src, MemWordToPMColor(dst_mem, dst_bgra), mode),
+          MemWordToPMColor(dst_mem, dst_bgra), cover),
+      dst_bgra);
 }
 
 bool ValidateImages() {
   // Image kernels against the scalar legacy chain: premul and unpremul
   // textures, both filters, every tile-mode pair, both supported blend modes
-  // and two coverage levels. The probe rows sweep across and past the
-  // texture on both axes (negative uv, wrap seams, right/bottom edges) so
-  // every tap branch runs; the bit-exact fuse must not trip on rounding.
+  // and two coverage levels, on kRGBA and kBGRA destinations (matching
+  // texture order plus one mixed order that exercises the fetch swap). The
+  // probe rows sweep across and past the texture on both axes (negative uv,
+  // wrap seams, right/bottom edges) so every tap branch runs; the bit-exact
+  // fuse must not trip on rounding.
   constexpr int32_t kTexW = 7;
   constexpr int32_t kTexH = 5;
   constexpr size_t kRowBytes = static_cast<size_t>(kTexW) * 4;
@@ -628,7 +653,8 @@ bool ValidateImages() {
   };
   for (int32_t y = 0; y < kTexH; y++) {
     for (int32_t x = 0; x < kTexW; x++) {
-      // Premul-legal pseudo-random words (alpha in byte 3, RGB <= alpha).
+      // Premul-legal pseudo-random words (alpha in byte 3, RGB <= alpha) in
+      // the kRGBA lane order.
       const uint32_t hash = static_cast<uint32_t>(y * kTexW + x) * 2654435761u;
       const uint32_t alpha = (hash >> 24) % 256;
       const uint32_t r = hash % (alpha + 1);
@@ -642,47 +668,61 @@ bool ValidateImages() {
                            static_cast<int32_t>(TileMode::kRepeat),
                            static_cast<int32_t>(TileMode::kMirror),
                            static_cast<int32_t>(TileMode::kDecal)};
+  const int orders[4][2] = {{0, 0}, {1, 1}, {0, 1}, {1, 0}};
   for (int alpha_type = 0; alpha_type < 2; alpha_type++) {
     for (int filter = 0; filter < 2; filter++) {
       for (int t = 0; t < 4; t++) {
-        ImageParams p{};
-        p.texels = texels;
-        p.tex_row_bytes = kRowBytes;
-        p.tex_width = kTexW;
-        p.tex_height = kTexH;
-        p.m00 = 0.13f;
-        p.m01 = 0.007f;
-        p.m02 = -0.2f;
-        p.m10 = 0.21f;
-        p.m11 = 0.011f;
-        p.m12 = -0.35f;
-        p.x_tile_mode = tiles[t];
-        p.y_tile_mode = tiles[(t + 1) % 4];
-        p.bilinear = filter == 1;
-        p.src_premul = alpha_type == 1;
-        for (BlendMode mode : {BlendMode::kSrc, BlendMode::kSrcOver}) {
-          for (uint32_t alpha : {255u, 128u}) {
-            // The value drives the paint alpha for both modes; the span
-            // cover only for SrcOver (the runtime gate keeps kSrc at full
-            // coverage - its kernel stores without interpolating).
-            p.global_alpha = static_cast<uint8_t>(alpha);
-            const uint32_t cover = mode == BlendMode::kSrcOver ? alpha : 255u;
-            for (int32_t y : {0, 3, 17}) {
-              constexpr int32_t kCount = 37;
-              uint32_t dst[kCount];
-              uint32_t expect[kCount];
-              for (int32_t i = 0; i < kCount; i++) {
-                dst[i] = ColorToPMColor(
-                    static_cast<uint32_t>(i * 2654435761u + 0x40404040u));
-                expect[i] = ReferenceImageBlend(
-                    mode, ReferenceImageColor(p, i, y), dst[i],
-                    static_cast<uint8_t>(alpha), static_cast<uint8_t>(cover));
-              }
-              ImageKernelFn kernel = SelectImageKernel(p, mode);
-              kernel(reinterpret_cast<uint8_t*>(dst), &p, 0, y, kCount, cover);
-              for (int32_t i = 0; i < kCount; i++) {
-                if (dst[i] != expect[i]) {
-                  return false;
+        for (const auto& order : orders) {
+          ImageParams p{};
+          p.tex_bgra = order[0];
+          p.dst_bgra = order[1];
+          p.texels = texels;
+          p.tex_row_bytes = kRowBytes;
+          p.tex_width = kTexW;
+          p.tex_height = kTexH;
+          p.m00 = 0.13f;
+          p.m01 = 0.007f;
+          p.m02 = -0.2f;
+          p.m10 = 0.21f;
+          p.m11 = 0.011f;
+          p.m12 = -0.35f;
+          p.x_tile_mode = tiles[t];
+          p.y_tile_mode = tiles[(t + 1) % 4];
+          p.bilinear = filter == 1;
+          p.src_premul = alpha_type == 1;
+          for (BlendMode mode : {BlendMode::kSrc, BlendMode::kSrcOver}) {
+            for (uint32_t alpha : {255u, 128u}) {
+              // The value drives the paint alpha for both modes; the span
+              // cover only for SrcOver (the runtime gate keeps kSrc at full
+              // coverage - its kernel stores without interpolating).
+              p.global_alpha = static_cast<uint8_t>(alpha);
+              const uint32_t cover = mode == BlendMode::kSrcOver ? alpha : 255u;
+              for (int32_t y : {0, 3, 17}) {
+                constexpr int32_t kCount = 37;
+                uint32_t dst[kCount];
+                uint32_t expect[kCount];
+                const bool dst_bgra = p.dst_bgra != 0;
+                const bool mixed = p.tex_bgra != p.dst_bgra;
+                for (int32_t i = 0; i < kCount; i++) {
+                  dst[i] = ColorToPMColor(
+                      static_cast<uint32_t>(i * 2654435761u + 0x40404040u));
+                  // ReferenceImageColor returns the texture's lane order; a
+                  // mixed draw swaps it into the destination order at fetch.
+                  uint32_t src_mem = ReferenceImageColor(p, i, y);
+                  if (mixed) {
+                    src_mem = PMColorSwapRB(src_mem);
+                  }
+                  expect[i] = ReferenceImageBlend(
+                      mode, src_mem, dst[i], static_cast<uint8_t>(alpha),
+                      static_cast<uint8_t>(cover), dst_bgra);
+                }
+                ImageKernelFn kernel = SelectImageKernel(p, mode);
+                kernel(reinterpret_cast<uint8_t*>(dst), &p, 0, y, kCount,
+                       cover);
+                for (int32_t i = 0; i < kCount; i++) {
+                  if (dst[i] != expect[i]) {
+                    return false;
+                  }
                 }
               }
             }
@@ -698,7 +738,7 @@ bool ValidateImages() {
 // MulDiv255Round(mask, alpha) then MulDiv255Round into the color, then the
 // real PorterDuffBlend), over memory words.
 uint32_t ReferenceMaskBlend(BlendMode mode, uint32_t src_pm, uint8_t coverage,
-                            uint8_t alpha, uint32_t dst_mem) {
+                            uint8_t alpha, uint32_t dst_mem, bool dst_bgra) {
   // The scalar BlendGlyphMaskRect chain: the global alpha folds into the
   // color, the blend runs at full coverage, and the raw mask byte
   // interpolates the result with the destination.
@@ -706,9 +746,11 @@ uint32_t ReferenceMaskBlend(BlendMode mode, uint32_t src_pm, uint8_t coverage,
       alpha == 255
           ? src_pm
           : PMColorMul(src_pm, ColorSetARGB(alpha, alpha, alpha, alpha));
-  return PMColorSwapRB(
-      ApplyCoverage(PorterDuffBlend(src, PMColorSwapRB(dst_mem), mode),
-                    PMColorSwapRB(dst_mem), coverage));
+  return PMColorToMemWord(
+      ApplyCoverage(
+          PorterDuffBlend(src, MemWordToPMColor(dst_mem, dst_bgra), mode),
+          MemWordToPMColor(dst_mem, dst_bgra), coverage),
+      dst_bgra);
 }
 
 bool ValidateMasks() {
@@ -724,18 +766,23 @@ bool ValidateMasks() {
     // Both kSrc and kSrcOver exercise every coverage edge through write-side
     // interpolation.
     MaskKernelFn kernel = SelectMaskKernel(mode);
-    for (uint32_t alpha : {255u, 128u}) {
-      uint32_t dst[71];
-      uint32_t expect[71];
-      for (size_t i = 0; i < 71; i++) {
-        dst[i] = ColorToPMColor(static_cast<uint32_t>(i * 2654435761u));
-        expect[i] = ReferenceMaskBlend(mode, 0xff204060u, mask[i],
-                                       static_cast<uint8_t>(alpha), dst[i]);
-      }
-      kernel(reinterpret_cast<uint8_t*>(dst), mask, 71, 0xff204060u, alpha);
-      for (size_t i = 0; i < 71; i++) {
-        if (dst[i] != expect[i]) {
-          return false;
+    for (int fmt = 0; fmt < 2; fmt++) {
+      const bool bgra = fmt == 1;
+      for (uint32_t alpha : {255u, 128u}) {
+        uint32_t dst[71];
+        uint32_t expect[71];
+        for (size_t i = 0; i < 71; i++) {
+          dst[i] = ColorToPMColor(static_cast<uint32_t>(i * 2654435761u));
+          expect[i] =
+              ReferenceMaskBlend(mode, 0xff204060u, mask[i],
+                                 static_cast<uint8_t>(alpha), dst[i], bgra);
+        }
+        kernel(reinterpret_cast<uint8_t*>(dst), mask, 71,
+               PMColorToMemWord(0xff204060u, bgra), alpha);
+        for (size_t i = 0; i < 71; i++) {
+          if (dst[i] != expect[i]) {
+            return false;
+          }
         }
       }
     }
@@ -777,43 +824,41 @@ void ValidateOnce() {
   // Same deterministic pattern shape as the unit tests: rows longer than a
   // vector plus tail, and alpha edges (0, 128, 255). Dispatches the kernels
   // directly - going through FillSolidSpans would re-enter this call_once.
-  struct Entry {
-    BlendMode mode;
-    RunKernelFn kernel;
-  };
-  const Entry entries[] = {
-      {BlendMode::kClear, HWY_DYNAMIC_DISPATCH(SolidRunClearKernel)},
-      {BlendMode::kSrc, HWY_DYNAMIC_DISPATCH(SolidRunSrcKernel)},
-      {BlendMode::kDst, HWY_DYNAMIC_DISPATCH(SolidRunDstKernel)},
-      {BlendMode::kSrcOver, HWY_DYNAMIC_DISPATCH(SolidRunSrcOverKernel)},
-      {BlendMode::kDstOver, HWY_DYNAMIC_DISPATCH(SolidRunDstOverKernel)},
-      {BlendMode::kSrcIn, HWY_DYNAMIC_DISPATCH(SolidRunSrcInKernel)},
-      {BlendMode::kDstIn, HWY_DYNAMIC_DISPATCH(SolidRunDstInKernel)},
-      {BlendMode::kSrcOut, HWY_DYNAMIC_DISPATCH(SolidRunSrcOutKernel)},
-      {BlendMode::kDstOut, HWY_DYNAMIC_DISPATCH(SolidRunDstOutKernel)},
-      {BlendMode::kSrcATop, HWY_DYNAMIC_DISPATCH(SolidRunSrcATopKernel)},
-      {BlendMode::kDstATop, HWY_DYNAMIC_DISPATCH(SolidRunDstATopKernel)},
-      {BlendMode::kXor, HWY_DYNAMIC_DISPATCH(SolidRunXorKernel)},
-      {BlendMode::kPlus, HWY_DYNAMIC_DISPATCH(SolidRunPlusKernel)},
-      {BlendMode::kModulate, HWY_DYNAMIC_DISPATCH(SolidRunModulateKernel)},
-      {BlendMode::kScreen, HWY_DYNAMIC_DISPATCH(SolidRunScreenKernel)},
-      {BlendMode::kOverlay, HWY_DYNAMIC_DISPATCH(SolidRunOverlayKernel)},
-      {BlendMode::kDarken, HWY_DYNAMIC_DISPATCH(SolidRunDarkenKernel)},
-      {BlendMode::kLighten, HWY_DYNAMIC_DISPATCH(SolidRunLightenKernel)},
-      {BlendMode::kColorDodge, HWY_DYNAMIC_DISPATCH(SolidRunColorDodgeKernel)},
-      {BlendMode::kColorBurn, HWY_DYNAMIC_DISPATCH(SolidRunColorBurnKernel)},
-      {BlendMode::kHardLight, HWY_DYNAMIC_DISPATCH(SolidRunHardLightKernel)},
-      {BlendMode::kDifference, HWY_DYNAMIC_DISPATCH(SolidRunDifferenceKernel)},
-      {BlendMode::kExclusion, HWY_DYNAMIC_DISPATCH(SolidRunExclusionKernel)},
-      {BlendMode::kMultiply, HWY_DYNAMIC_DISPATCH(SolidRunMultiplyKernel)},
+  // Every mode runs on both the kRGBA and the kBGRA word order (the HSL
+  // modes pick their dedicated no-swap kernels through SelectRunKernel).
+  const BlendMode entries[] = {
+      BlendMode::kClear,
+      BlendMode::kSrc,
+      BlendMode::kDst,
+      BlendMode::kSrcOver,
+      BlendMode::kDstOver,
+      BlendMode::kSrcIn,
+      BlendMode::kDstIn,
+      BlendMode::kSrcOut,
+      BlendMode::kDstOut,
+      BlendMode::kSrcATop,
+      BlendMode::kDstATop,
+      BlendMode::kXor,
+      BlendMode::kPlus,
+      BlendMode::kModulate,
+      BlendMode::kScreen,
+      BlendMode::kOverlay,
+      BlendMode::kDarken,
+      BlendMode::kLighten,
+      BlendMode::kColorDodge,
+      BlendMode::kColorBurn,
+      BlendMode::kHardLight,
+      BlendMode::kDifference,
+      BlendMode::kExclusion,
+      BlendMode::kMultiply,
       // kSoftLight is deliberately absent: Highway's NEON Sqrt is an
       // rsqrte+NR approximation, so the kernel differs from std::sqrt by
       // ~1 ulp and a bit-exact fuse would trip; the unit tests cover it
       // with a +/-1 tolerance instead.
-      {BlendMode::kHue, HWY_DYNAMIC_DISPATCH(SolidRunHueKernel)},
-      {BlendMode::kSaturation, HWY_DYNAMIC_DISPATCH(SolidRunSaturationKernel)},
-      {BlendMode::kColor, HWY_DYNAMIC_DISPATCH(SolidRunColorKernel)},
-      {BlendMode::kLuminosity, HWY_DYNAMIC_DISPATCH(SolidRunLuminosityKernel)},
+      BlendMode::kHue,
+      BlendMode::kSaturation,
+      BlendMode::kColor,
+      BlendMode::kLuminosity,
   };
   // Premul src colors (channel values bounded by alpha): the mixed
   // Porter-Duff sums are byte-safe only on premul operands, which is the
@@ -827,32 +872,41 @@ void ValidateOnce() {
     dst[i] = ColorToPMColor(static_cast<uint32_t>(i * 2654435761u));
     out[i] = dst[i];
   }
-  for (const Entry& e : entries) {
-    for (uint32_t src_pm : srcs) {
-      // Full coverage for every mode; partial coverage runs through the
-      // write-side SrcOver cover kernel below (the non-SrcOver kernels stay
-      // gated to full coverage like the runtime call sites).
-      e.kernel(reinterpret_cast<uint8_t*>(out), 71, src_pm);
-      for (size_t i = 0; i < 71; i++) {
-        if (out[i] != ReferenceBlend(e.mode, src_pm, dst[i], 255)) {
-          return;
+  for (BlendMode mode : entries) {
+    for (int fmt = 0; fmt < 2; fmt++) {
+      const bool bgra = fmt == 1;
+      RunKernelFn kernel = SelectRunKernel(mode, bgra);
+      for (uint32_t src_pm : srcs) {
+        // Full coverage for every mode; partial coverage runs through the
+        // write-side SrcOver cover kernel below (the non-SrcOver kernels
+        // stay gated to full coverage like the runtime call sites).
+        kernel(reinterpret_cast<uint8_t*>(out), 71,
+               PMColorToMemWord(src_pm, bgra));
+        for (size_t i = 0; i < 71; i++) {
+          if (out[i] != ReferenceBlend(mode, src_pm, dst[i], 255, bgra)) {
+            return;
+          }
+          out[i] = dst[i];
         }
-        out[i] = dst[i];
       }
     }
   }
   {
     auto cover_kernel = HWY_DYNAMIC_DISPATCH(SolidRunSrcOverCoverKernel);
-    for (uint32_t src_pm : srcs) {
-      for (int cover_int = 0; cover_int < 256; cover_int += 5) {
-        const uint8_t cover = static_cast<uint8_t>(cover_int);
-        cover_kernel(reinterpret_cast<uint8_t*>(out), 71, src_pm, cover);
-        for (size_t i = 0; i < 71; i++) {
-          if (out[i] !=
-              ReferenceBlend(BlendMode::kSrcOver, src_pm, dst[i], cover)) {
-            return;
+    for (int fmt = 0; fmt < 2; fmt++) {
+      const bool bgra = fmt == 1;
+      for (uint32_t src_pm : srcs) {
+        for (int cover_int = 0; cover_int < 256; cover_int += 5) {
+          const uint8_t cover = static_cast<uint8_t>(cover_int);
+          cover_kernel(reinterpret_cast<uint8_t*>(out), 71,
+                       PMColorToMemWord(src_pm, bgra), cover);
+          for (size_t i = 0; i < 71; i++) {
+            if (out[i] != ReferenceBlend(BlendMode::kSrcOver, src_pm, dst[i],
+                                         cover, bgra)) {
+              return;
+            }
+            out[i] = dst[i];
           }
-          out[i] = dst[i];
         }
       }
     }
@@ -897,7 +951,8 @@ void ValidateOnce() {
                  reinterpret_cast<const uint8_t*>(var_src), 71);
     for (size_t i = 0; i < 71; i++) {
       if (out[i] != ReferenceBlend(BlendMode::kSrcOver,
-                                   PMColorSwapRB(var_src[i]), dst[i], 255)) {
+                                   PMColorSwapRB(var_src[i]), dst[i], 255,
+                                   false)) {
         return;
       }
     }
@@ -908,7 +963,7 @@ void ValidateOnce() {
       for (size_t i = 0; i < 71; i++) {
         if (out[i] != ReferenceBlend(BlendMode::kSrcOver,
                                      PMColorSwapRB(var_src[i]), dst[i],
-                                     static_cast<uint8_t>(cover))) {
+                                     static_cast<uint8_t>(cover), false)) {
           return;
         }
       }
@@ -919,20 +974,26 @@ void ValidateOnce() {
     }
     for (bool src_premul : {false, true}) {
       for (uint32_t ga : {255u, 128u, 0u}) {
-        prepare_row(reinterpret_cast<uint8_t*>(out),
-                    reinterpret_cast<const uint8_t*>(raw_tex), 71, src_premul,
-                    ga);
-        const uint32_t opacity = ColorSetARGB(ga, ga, ga, ga);
-        for (size_t i = 0; i < 71; i++) {
-          uint32_t expect = PMColorSwapRB(raw_tex[i]);
-          if (!src_premul) {
-            expect = ColorToPMColor(expect);
-          }
-          if (ga != 255) {
-            expect = PMColorMul(expect, opacity);
-          }
-          if (out[i] != PMColorSwapRB(expect)) {
-            return;
+        for (uint32_t swap : {0u, 1u}) {
+          prepare_row(reinterpret_cast<uint8_t*>(out),
+                      reinterpret_cast<const uint8_t*>(raw_tex), 71, src_premul,
+                      ga, swap);
+          const uint32_t opacity = ColorSetARGB(ga, ga, ga, ga);
+          for (size_t i = 0; i < 71; i++) {
+            uint32_t expect = PMColorSwapRB(raw_tex[i]);
+            if (!src_premul) {
+              expect = ColorToPMColor(expect);
+            }
+            if (ga != 255) {
+              expect = PMColorMul(expect, opacity);
+            }
+            expect = PMColorSwapRB(expect);
+            if (swap != 0) {
+              expect = PMColorSwapRB(expect);
+            }
+            if (out[i] != expect) {
+              return;
+            }
           }
         }
       }
@@ -1254,7 +1315,7 @@ bool ValidateGradientModes() {
                                                             : 0;
     for (size_t i = 0; i < 71; i++) {
       const uint32_t expect =
-          ReferenceBlend(mode, PMColorSwapRB(src[i]), dst[i], 255);
+          ReferenceBlend(mode, PMColorSwapRB(src[i]), dst[i], 255, false);
       for (int shift = 0; shift < 32; shift += 8) {
         const int32_t d = static_cast<int32_t>((out[i] >> shift) & 0xff) -
                           static_cast<int32_t>((expect >> shift) & 0xff);
@@ -1476,7 +1537,7 @@ bool ValidateColorFilterParams(const ColorFilterParams& cf) {
     return true;
   }
   if (cf.kind == ColorFilterKind::kBlend) {
-    return SelectRunKernel(cf.blend_mode) != nullptr;
+    return SelectRunKernel(cf.blend_mode, false) != nullptr;
   }
   if (cf.kind == ColorFilterKind::kCallback) {
     return cf.callback != nullptr;
@@ -1485,10 +1546,11 @@ bool ValidateColorFilterParams(const ColorFilterParams& cf) {
 }
 
 void ApplyColorFilterRow(uint32_t* pixels_mem, size_t count,
-                         const ColorFilterParams& cf) {
+                         const ColorFilterParams& cf, bool dst_bgra) {
   if (cf.kind == ColorFilterKind::kBlend) {
-    RunKernelFn kernel = SelectRunKernel(cf.blend_mode);
-    kernel(reinterpret_cast<uint8_t*>(pixels_mem), count, cf.blend_color_pm);
+    RunKernelFn kernel = SelectRunKernel(cf.blend_mode, dst_bgra);
+    kernel(reinterpret_cast<uint8_t*>(pixels_mem), count,
+           PMColorToMemWord(cf.blend_color_pm, dst_bgra));
   } else if (cf.kind == ColorFilterKind::kCallback) {
     cf.callback(pixels_mem, count, cf.callback_ctx);
   }
@@ -1512,7 +1574,7 @@ void BlendStagedChunk(BlendMode mode, uint8_t* dst, const uint8_t* src,
                       size_t n, uint32_t cover, VariableKernelFn variable,
                       VariableKernelFn var_src_over,
                       VariableCoverKernelFn var_src_over_cover,
-                      ApplyCoverFn apply_cover) {
+                      ApplyCoverFn apply_cover, bool dst_bgra) {
   if (mode == BlendMode::kSrc) {
     if (cover == 255) {
       memcpy(dst, src, n * 4);
@@ -1535,8 +1597,10 @@ void BlendStagedChunk(BlendMode mode, uint8_t* dst, const uint8_t* src,
       uint32_t* dst32 = reinterpret_cast<uint32_t*>(dst);
       const uint32_t* src32 = reinterpret_cast<const uint32_t*>(src);
       for (size_t k = 0; k < n; k++) {
-        dst32[k] = PMColorSwapRB(PorterDuffBlend(
-            PMColorSwapRB(src32[k]), PMColorSwapRB(dst32[k]), mode));
+        dst32[k] = PMColorToMemWord(
+            PorterDuffBlend(MemWordToPMColor(src32[k], dst_bgra),
+                            MemWordToPMColor(dst32[k], dst_bgra), mode),
+            dst_bgra);
       }
     } else {
       variable(dst, src, n);
@@ -1548,8 +1612,12 @@ void BlendStagedChunk(BlendMode mode, uint8_t* dst, const uint8_t* src,
   if (hsl) {
     const uint32_t* src32 = reinterpret_cast<const uint32_t*>(src);
     for (size_t k = 0; k < n; k++) {
-      blended[k] = PMColorSwapRB(PorterDuffBlend(
-          PMColorSwapRB(src32[k]), PMColorSwapRB(blended[k]), mode));
+      // blended[] feeds ApplyCover (lane-symmetric), so it stays in the
+      // destination's word order.
+      blended[k] = PMColorToMemWord(
+          PorterDuffBlend(MemWordToPMColor(src32[k], dst_bgra),
+                          MemWordToPMColor(blended[k], dst_bgra), mode),
+          dst_bgra);
     }
   } else {
     variable(reinterpret_cast<uint8_t*>(blended), src, n);
@@ -1579,7 +1647,7 @@ bool SupportsSolidMode(BlendMode mode) {
 
 bool FillSolidSpans(BlendMode mode, uint32_t src_pm, uint8_t* dst_base,
                     size_t row_bytes, int32_t width, int32_t height,
-                    const Span* spans, size_t span_count) {
+                    const Span* spans, size_t span_count, bool dst_bgra) {
   // Callers gate on SWContext::AccelEnabled() (the context lives in the
   // skity target, not this archive); only the Validate fuse is checked here.
   if (!Available()) {
@@ -1588,10 +1656,11 @@ bool FillSolidSpans(BlendMode mode, uint32_t src_pm, uint8_t* dst_base,
   if (mode == BlendMode::kDst) {
     return true;
   }
-  RunKernelFn kernel = SelectRunKernel(mode);
+  RunKernelFn kernel = SelectRunKernel(mode, dst_bgra);
   if (kernel == nullptr) {
     return false;
   }
+  const uint32_t src_word = PMColorToMemWord(src_pm, dst_bgra);
   // The cast resolves the Caller -> function pointer conversion before the
   // conditional: MSVC rejects a conditional whose operands are a Highway
   // Caller and nullptr (no conversion either way).
@@ -1635,20 +1704,21 @@ bool FillSolidSpans(BlendMode mode, uint32_t src_pm, uint8_t* dst_base,
     uint8_t* dst = dst_base + static_cast<size_t>(y) * row_bytes +
                    static_cast<size_t>(x) * 4;
     if (cover == 255) {
-      kernel(dst, static_cast<size_t>(len), src_pm);
+      kernel(dst, static_cast<size_t>(len), src_word);
     } else if (src_over_cover != nullptr) {
       // Write-side SrcOver: blend the full color, then interpolate with the
       // destination.
-      src_over_cover(dst, static_cast<size_t>(len), src_pm,
+      src_over_cover(dst, static_cast<size_t>(len), src_word,
                      static_cast<uint32_t>(cover));
     } else if (len < 4) {
       // Short AA edge spans (1-3 pixels): avoid staging copy + indirect hops.
       uint32_t* dst32 = reinterpret_cast<uint32_t*>(dst);
       for (int32_t k = 0; k < len; k++) {
-        const uint32_t d_pm = PMColorSwapRB(dst32[k]);
+        const uint32_t d_pm = MemWordToPMColor(dst32[k], dst_bgra);
         dst32[k] =
-            PMColorSwapRB(ApplyCoverage(PorterDuffBlend(src_pm, d_pm, mode),
-                                        d_pm, static_cast<uint8_t>(cover)));
+            PMColorToMemWord(ApplyCoverage(PorterDuffBlend(src_pm, d_pm, mode),
+                                           d_pm, static_cast<uint8_t>(cover)),
+                             dst_bgra);
       }
     } else {
       // Write-side coverage for non-SrcOver modes: blend into a staged chunk
@@ -1659,7 +1729,7 @@ bool FillSolidSpans(BlendMode mode, uint32_t src_pm, uint8_t* dst_base,
         if (needs_dst_copy) {
           memcpy(blended, dst_chunk, n * 4);
         }
-        kernel(reinterpret_cast<uint8_t*>(blended), n, src_pm);
+        kernel(reinterpret_cast<uint8_t*>(blended), n, src_word);
         apply_cover(dst_chunk, reinterpret_cast<const uint8_t*>(blended), n,
                     static_cast<uint32_t>(cover));
       }
@@ -1670,17 +1740,19 @@ bool FillSolidSpans(BlendMode mode, uint32_t src_pm, uint8_t* dst_base,
 
 bool FillSolidRect(BlendMode mode, uint32_t src_pm, uint8_t* dst_base,
                    size_t row_bytes, int32_t dst_width, int32_t dst_height,
-                   int32_t x, int32_t y, int32_t width, int32_t height) {
+                   int32_t x, int32_t y, int32_t width, int32_t height,
+                   bool dst_bgra) {
   if (!Available()) {
     return false;
   }
   if (mode == BlendMode::kDst) {
     return true;
   }
-  RunKernelFn kernel = SelectRunKernel(mode);
+  RunKernelFn kernel = SelectRunKernel(mode, dst_bgra);
   if (kernel == nullptr) {
     return false;
   }
+  const uint32_t src_word = PMColorToMemWord(src_pm, dst_bgra);
   const int32_t x0 = std::max(x, 0);
   const int32_t y0 = std::max(y, 0);
   const int32_t x1 = std::min(x + width, dst_width);
@@ -1696,7 +1768,7 @@ bool FillSolidRect(BlendMode mode, uint32_t src_pm, uint8_t* dst_base,
   // vectors.
   if (len <= 16 && (mode == BlendMode::kSrc ||
                     (mode == BlendMode::kSrcOver && (src_pm >> 24) == 255u))) {
-    const uint32_t word = PMColorSwapRB(src_pm);
+    const uint32_t word = src_word;
     for (int32_t r = y0; r < y1; r++) {
       uint32_t* dst32 = reinterpret_cast<uint32_t*>(row);
       for (size_t i = 0; i < len; i++) {
@@ -1707,7 +1779,7 @@ bool FillSolidRect(BlendMode mode, uint32_t src_pm, uint8_t* dst_base,
     return true;
   }
   for (int32_t r = y0; r < y1; r++) {
-    kernel(row, len, src_pm);
+    kernel(row, len, src_word);
     row += row_bytes;
   }
   return true;
@@ -1715,7 +1787,7 @@ bool FillSolidRect(BlendMode mode, uint32_t src_pm, uint8_t* dst_base,
 
 bool InitSolidBlitter(BlendMode mode, uint32_t src_pm, uint8_t* dst_base,
                       size_t row_bytes, int32_t dst_width, int32_t dst_height,
-                      SolidBlitter* out) {
+                      bool dst_bgra, SolidBlitter* out) {
   if (out == nullptr || dst_base == nullptr || !Available()) {
     return false;
   }
@@ -1724,6 +1796,8 @@ bool InitSolidBlitter(BlendMode mode, uint32_t src_pm, uint8_t* dst_base,
   out->dst_width = dst_width;
   out->dst_height = dst_height;
   out->src_pm = src_pm;
+  out->src_word = PMColorToMemWord(src_pm, dst_bgra);
+  out->bgra = dst_bgra;
   out->mode = mode;
   out->is_noop = (mode == BlendMode::kDst);
   if (out->is_noop) {
@@ -1735,7 +1809,7 @@ bool InitSolidBlitter(BlendMode mode, uint32_t src_pm, uint8_t* dst_base,
     out->needs_dst_copy = false;
     return true;
   }
-  out->run_kernel = SelectRunKernel(mode);
+  out->run_kernel = SelectRunKernel(mode, dst_bgra);
   if (out->run_kernel == nullptr) {
     return false;
   }
@@ -1776,16 +1850,18 @@ void BlitSolidSpan(const SolidBlitter& blitter, int32_t x, int32_t y,
   uint8_t* dst = blitter.dst_base + static_cast<size_t>(y) * blitter.row_bytes +
                  static_cast<size_t>(x) * 4;
   if (cover == 255) {
-    blitter.run_kernel(dst, static_cast<size_t>(len), blitter.src_pm);
+    blitter.run_kernel(dst, static_cast<size_t>(len), blitter.src_word);
   } else if (blitter.src_over_cover != nullptr) {
-    blitter.src_over_cover(dst, static_cast<size_t>(len), blitter.src_pm,
+    blitter.src_over_cover(dst, static_cast<size_t>(len), blitter.src_word,
                            static_cast<uint32_t>(cover));
   } else if (len < 4) {
     uint32_t* dst32 = reinterpret_cast<uint32_t*>(dst);
     for (int32_t k = 0; k < len; k++) {
-      const uint32_t d_pm = PMColorSwapRB(dst32[k]);
-      dst32[k] = PMColorSwapRB(ApplyCoverage(
-          PorterDuffBlend(blitter.src_pm, d_pm, blitter.mode), d_pm, cover));
+      const uint32_t d_pm = MemWordToPMColor(dst32[k], blitter.bgra);
+      dst32[k] = PMColorToMemWord(
+          ApplyCoverage(PorterDuffBlend(blitter.src_pm, d_pm, blitter.mode),
+                        d_pm, cover),
+          blitter.bgra);
     }
   } else {
     alignas(64) uint32_t blended[kStagedChunk];
@@ -1796,7 +1872,7 @@ void BlitSolidSpan(const SolidBlitter& blitter, int32_t x, int32_t y,
         memcpy(blended, dst_chunk, n * 4);
       }
       blitter.run_kernel(reinterpret_cast<uint8_t*>(blended), n,
-                         blitter.src_pm);
+                         blitter.src_word);
       blitter.apply_cover(dst_chunk, reinterpret_cast<const uint8_t*>(blended),
                           n, static_cast<uint32_t>(cover));
     }
@@ -1823,7 +1899,7 @@ void BlitSolidMaskRow(const SolidBlitter& blitter, int32_t x, int32_t y,
   uint8_t* dst = blitter.dst_base + static_cast<size_t>(y) * blitter.row_bytes +
                  static_cast<size_t>(x) * 4;
   if (blitter.mask_kernel != nullptr) {
-    blitter.mask_kernel(dst, mask, static_cast<size_t>(len), blitter.src_pm,
+    blitter.mask_kernel(dst, mask, static_cast<size_t>(len), blitter.src_word,
                         255u);
     return;
   }
@@ -1834,7 +1910,8 @@ void BlitSolidMaskRow(const SolidBlitter& blitter, int32_t x, int32_t y,
     if (blitter.needs_dst_copy) {
       memcpy(blended, dst_chunk, n * 4);
     }
-    blitter.run_kernel(reinterpret_cast<uint8_t*>(blended), n, blitter.src_pm);
+    blitter.run_kernel(reinterpret_cast<uint8_t*>(blended), n,
+                       blitter.src_word);
     blitter.apply_mask(dst_chunk, reinterpret_cast<const uint8_t*>(blended),
                        mask + off, n);
   }
@@ -1894,9 +1971,11 @@ void ClampCoverageRow(const uint16_t* src, uint8_t* dst, size_t count) {
 
 bool BuildGradientLUT(const GradientParams& params, uint32_t* lut) {
   if (params.color_count < 2 || params.seg_start == nullptr ||
-      params.seg_end == nullptr || params.colors == nullptr) {
+      params.seg_end == nullptr || params.colors == nullptr ||
+      (params.lut_bgra != 0 && params.lut_bgra != 1)) {
     return false;
   }
+  const bool lut_bgra = params.lut_bgra != 0;
   for (int32_t i = 0; i < 512; i++) {
     // The last entry uses the left limit at t = 1: kRepeat is discontinuous
     // there (fract(1) wraps to colors[0]), and interpolating across the
@@ -1907,7 +1986,10 @@ bool BuildGradientLUT(const GradientParams& params, uint32_t* lut) {
     // wrapped colors[0].
     const float t =
         i == 511 ? 1.0f - 2.f / (1 << 12) : static_cast<float>(i) / 511.f;
-    lut[i] = ReferenceGradientColor(params, t);
+    // ReferenceGradientColor already emits the kRGBA memory word; the kBGRA
+    // LUT is its R/B swap.
+    const uint32_t word = ReferenceGradientColor(params, t);
+    lut[i] = lut_bgra ? PMColorSwapRB(word) : word;
   }
   return true;
 }
@@ -1922,6 +2004,7 @@ struct GradientLUTCacheSlot {
   uint64_t hash = 0;
   // Identity of the stop table the LUT was built from.
   int32_t tile_mode = -1;
+  int32_t lut_bgra = -1;
   bool use_offsets = false;
   bool premul_stops = false;
   float first_offset = 0.f;
@@ -1946,6 +2029,7 @@ uint64_t StopTableHash(const GradientParams& p) {
     }
   };
   mix(&p.tile_mode, sizeof(p.tile_mode));
+  mix(&p.lut_bgra, sizeof(p.lut_bgra));
   mix(&p.use_offsets, sizeof(p.use_offsets));
   mix(&p.premul_stops, sizeof(p.premul_stops));
   mix(&p.first_offset, sizeof(p.first_offset));
@@ -1960,7 +2044,8 @@ uint64_t StopTableHash(const GradientParams& p) {
 
 bool StopTableEqual(const GradientLUTCacheSlot& slot, const GradientParams& p) {
   const size_t segs = static_cast<size_t>(p.color_count - 1);
-  return slot.tile_mode == p.tile_mode && slot.use_offsets == p.use_offsets &&
+  return slot.tile_mode == p.tile_mode && slot.lut_bgra == p.lut_bgra &&
+         slot.use_offsets == p.use_offsets &&
          slot.premul_stops == p.premul_stops &&
          slot.first_offset == p.first_offset &&
          slot.color_count == p.color_count && slot.seg_start.size() == segs &&
@@ -1993,6 +2078,7 @@ const uint32_t* AcquireGradientLUT(const GradientParams& params) {
   next = (next + 1) % kGradientLUTCacheSlots;
   slot.hash = hash;
   slot.tile_mode = params.tile_mode;
+  slot.lut_bgra = params.lut_bgra;
   slot.use_offsets = params.use_offsets;
   slot.premul_stops = params.premul_stops;
   slot.first_offset = params.first_offset;
@@ -2013,10 +2099,11 @@ const uint32_t* AcquireGradientLUT(const GradientParams& params) {
 
 bool FillGradientSpans(const GradientParams& params, BlendMode mode,
                        uint8_t* dst_base, size_t row_bytes, int32_t width,
-                       int32_t height, const Span* spans, size_t span_count) {
+                       int32_t height, const Span* spans, size_t span_count,
+                       bool dst_bgra) {
   // Same contract as FillSolidSpans: the caller checked the SWContext accel
   // gate.
-  if (!Available()) {
+  if (!Available() || params.lut_bgra != (dst_bgra ? 1 : 0)) {
     return false;
   }
   // r = d: nothing to write.
@@ -2098,7 +2185,8 @@ bool FillGradientSpans(const GradientParams& params, BlendMode mode,
                    255);
       BlendStagedChunk(mode, dst + static_cast<size_t>(off) * 4,
                        reinterpret_cast<const uint8_t*>(staged), n, cover,
-                       variable, var_src_over, var_src_over_cover, apply_cover);
+                       variable, var_src_over, var_src_over_cover, apply_cover,
+                       dst_bgra);
     }
   }
   return true;
@@ -2140,9 +2228,13 @@ bool FillImageSpans(const ImageParams& params, BlendMode mode,
       params.tex_height < 1 ||
       params.tex_row_bytes < static_cast<size_t>(params.tex_width) * 4 ||
       params.tex_row_bytes * static_cast<size_t>(params.tex_height) >
-          0xffffffffull) {
+          0xffffffffull ||
+      (params.tex_bgra != 0 && params.tex_bgra != 1) ||
+      (params.dst_bgra != 0 && params.dst_bgra != 1)) {
     return false;
   }
+  const bool dst_bgra = params.dst_bgra != 0;
+  const bool tex_swap_rb = (params.tex_bgra != 0) != (params.dst_bgra != 0);
   const float matrix[6] = {params.m00, params.m01, params.m02,
                            params.m10, params.m11, params.m12};
   for (float entry : matrix) {
@@ -2178,8 +2270,9 @@ bool FillImageSpans(const ImageParams& params, BlendMode mode,
   int32_t blit_dx = 0;
   int32_t blit_dy = 0;
   const bool can_blit_1to1 = CanBlit1To1(params, blit_dx, blit_dy);
-  const bool direct_texel_src =
-      params.src_premul && params.global_alpha == 255 && !has_filter;
+  const bool direct_texel_src = params.src_premul &&
+                                params.global_alpha == 255 && !has_filter &&
+                                !tex_swap_rb;
 
   alignas(64) uint32_t staged[kStagedChunk];
 
@@ -2225,7 +2318,7 @@ bool FillImageSpans(const ImageParams& params, BlendMode mode,
         if (cover == 255) {
           BlendStagedChunk(mode, dst, src_row, static_cast<size_t>(len), 255,
                            variable, var_src_over, var_src_over_cover,
-                           apply_cover);
+                           apply_cover, dst_bgra);
         } else {
           for (int32_t off = 0; off < len; off += kStagedChunk) {
             const size_t n =
@@ -2233,7 +2326,7 @@ bool FillImageSpans(const ImageParams& params, BlendMode mode,
             BlendStagedChunk(mode, dst + static_cast<size_t>(off) * 4,
                              src_row + static_cast<size_t>(off) * 4, n, cover,
                              variable, var_src_over, var_src_over_cover,
-                             apply_cover);
+                             apply_cover, dst_bgra);
           }
         }
         continue;
@@ -2241,19 +2334,20 @@ bool FillImageSpans(const ImageParams& params, BlendMode mode,
       for (int32_t off = 0; off < len; off += kStagedChunk) {
         const size_t n = static_cast<size_t>(std::min(kStagedChunk, len - off));
         const uint8_t* src_chunk = src_row + static_cast<size_t>(off) * 4;
-        if (params.src_premul && params.global_alpha == 255) {
+        if (params.src_premul && params.global_alpha == 255 && !tex_swap_rb) {
           memcpy(staged, src_chunk, n * 4);
         } else {
           prepare_row(reinterpret_cast<uint8_t*>(staged), src_chunk, n,
-                      params.src_premul, params.global_alpha);
+                      params.src_premul, params.global_alpha,
+                      tex_swap_rb ? 1u : 0u);
         }
         if (has_filter) {
-          ApplyColorFilterRow(staged, n, params.color_filter);
+          ApplyColorFilterRow(staged, n, params.color_filter, dst_bgra);
         }
         BlendStagedChunk(mode, dst + static_cast<size_t>(off) * 4,
                          reinterpret_cast<const uint8_t*>(staged), n, cover,
                          variable, var_src_over, var_src_over_cover,
-                         apply_cover);
+                         apply_cover, dst_bgra);
       }
       continue;
     }
@@ -2268,11 +2362,12 @@ bool FillImageSpans(const ImageParams& params, BlendMode mode,
       fetch_kernel(reinterpret_cast<uint8_t*>(staged), &params, x + off, y, n,
                    255);
       if (has_filter) {
-        ApplyColorFilterRow(staged, n, params.color_filter);
+        ApplyColorFilterRow(staged, n, params.color_filter, dst_bgra);
       }
       BlendStagedChunk(mode, dst + static_cast<size_t>(off) * 4,
                        reinterpret_cast<const uint8_t*>(staged), n, cover,
-                       variable, var_src_over, var_src_over_cover, apply_cover);
+                       variable, var_src_over, var_src_over_cover, apply_cover,
+                       dst_bgra);
     }
   }
   return true;
@@ -2282,7 +2377,7 @@ bool BlendMaskRect(BlendMode mode, uint32_t src_pm, uint8_t global_alpha,
                    uint8_t* dst_base, size_t row_bytes, int32_t dst_width,
                    int32_t dst_height, int32_t x, int32_t y,
                    const uint8_t* mask, size_t mask_stride, int32_t width,
-                   int32_t height) {
+                   int32_t height, bool dst_bgra) {
   // Same contract as FillSolidSpans: the caller checked the SWContext accel
   // gate.
   if (!Available()) {
@@ -2307,27 +2402,28 @@ bool BlendMaskRect(BlendMode mode, uint32_t src_pm, uint8_t global_alpha,
   mask +=
       static_cast<size_t>(y0 - y) * mask_stride + static_cast<size_t>(x0 - x);
   const size_t count = static_cast<size_t>(x1 - x0);
+  const uint32_t src_word = PMColorToMemWord(src_pm, dst_bgra);
   MaskKernelFn fused_kernel = SelectMaskKernel(mode);
   if (fused_kernel != nullptr) {
     for (int32_t row = y0; row < y1; row++) {
       fused_kernel(dst_base + static_cast<size_t>(row) * row_bytes +
                        static_cast<size_t>(x0) * 4,
-                   mask, count, src_pm, global_alpha);
+                   mask, count, src_word, global_alpha);
       mask += mask_stride;
     }
     return true;
   }
 
-  RunKernelFn solid_kernel = SelectRunKernel(mode);
+  RunKernelFn solid_kernel = SelectRunKernel(mode, dst_bgra);
   if (solid_kernel == nullptr) {
     return false;
   }
   ApplyMaskFn apply_mask = HWY_DYNAMIC_DISPATCH(ApplyMaskRunKernel);
   const uint32_t opacity_src =
       global_alpha == 255
-          ? src_pm
-          : PMColorMul(src_pm, ColorSetARGB(global_alpha, global_alpha,
-                                            global_alpha, global_alpha));
+          ? src_word
+          : PMColorMul(src_word, ColorSetARGB(global_alpha, global_alpha,
+                                              global_alpha, global_alpha));
   const bool needs_dst_copy = mode != BlendMode::kClear;
   alignas(64) uint32_t blended[kStagedChunk];
   for (int32_t row = y0; row < y1; row++) {

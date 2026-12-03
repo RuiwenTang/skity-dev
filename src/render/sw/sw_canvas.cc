@@ -84,7 +84,26 @@ std::shared_ptr<ColorFilter> ResolveColorFilterForTarget(
 }
 }  // namespace
 
+// Premul RGBA8888 and BGRA8888 share the 4-byte-per-pixel lane-symmetric
+// layout used by the accelerated and glyph-mask paths.
+static bool IsRGBAOrBGRA(ColorType type) {
+  return type == ColorType::kRGBA || type == ColorType::kBGRA;
+}
+
 #ifdef SKITY_SW_ACCEL
+// Writable, accel-eligible premul surface of either byte order. Read-only
+// bitmaps keep the scalar path, which writes through SWRenderTarget (its
+// pixel address is null there).
+static bool AccelWritableSurface(const Bitmap* bitmap) {
+  return SWRenderTarget::IsWritable(bitmap) &&
+         bitmap->GetAlphaType() == AlphaType::kPremul_AlphaType &&
+         IsRGBAOrBGRA(bitmap->GetColorType());
+}
+
+static bool AccelDstIsBGRA(const Bitmap* bitmap) {
+  return bitmap->GetColorType() == ColorType::kBGRA;
+}
+
 static uint32_t ResolveSolidPMColor(const Paint& paint, bool stroke,
                                     Bitmap* bitmap) {
   const auto& bitmap_space = bitmap->GetPixmap()->GetColorSpace();
@@ -99,22 +118,22 @@ static uint32_t ResolveSolidPMColor(const Paint& paint, bool stroke,
 }
 
 // Fast path: constant-color fills (no shader; optional color filter folded
-// once into src_pm) on premul RGBA8888 targets go straight to the SIMD
-// kernels; falls back to the legacy brush when anything is unsupported.
+// once into src_pm) on premul RGBA8888/BGRA8888 targets go straight to the
+// SIMD kernels; falls back to the legacy brush when anything is unsupported.
 static bool TryAccelerateSolidFill(const Span* spans, size_t span_count,
                                    const Paint& paint, bool stroke,
                                    Bitmap* bitmap, const SWContext* context) {
   if (!context->AccelEnabled() || span_count == 0 || paint.GetShader() ||
       !sw_accel::SupportsSolidMode(paint.GetBlendMode()) ||
-      bitmap->GetAlphaType() != AlphaType::kPremul_AlphaType ||
-      bitmap->GetColorType() != ColorType::kRGBA) {
+      !AccelWritableSurface(bitmap)) {
     return false;
   }
   const uint32_t src_pm = ResolveSolidPMColor(paint, stroke, bitmap);
-  return sw_accel::FillSolidSpans(
-      paint.GetBlendMode(), src_pm, bitmap->GetPixelAddr(), bitmap->RowBytes(),
-      static_cast<int32_t>(bitmap->Width()),
-      static_cast<int32_t>(bitmap->Height()), spans, span_count);
+  return sw_accel::FillSolidSpans(paint.GetBlendMode(), src_pm,
+                                  bitmap->GetPixelAddr(), bitmap->RowBytes(),
+                                  static_cast<int32_t>(bitmap->Width()),
+                                  static_cast<int32_t>(bitmap->Height()), spans,
+                                  span_count, AccelDstIsBGRA(bitmap));
 }
 
 struct DirectSolidSinkCtx {
@@ -467,8 +486,7 @@ bool SWCanvas::TryRasterAndBlendDirectSolid(Path const& path,
 #ifdef SKITY_SW_ACCEL
   if (!context_->AccelEnabled() || paint.GetShader() ||
       !sw_accel::SupportsSolidMode(paint.GetBlendMode()) ||
-      bitmap_->GetAlphaType() != AlphaType::kPremul_AlphaType ||
-      bitmap_->GetColorType() != ColorType::kRGBA) {
+      !AccelWritableSurface(bitmap_)) {
     return false;
   }
   const auto& clip = CurrentState()->clip;
@@ -497,10 +515,11 @@ bool SWCanvas::TryRasterAndBlendDirectSolid(Path const& path,
 
   const uint32_t src_pm = ResolveSolidPMColor(paint, stroke, bitmap_);
   DirectSolidSinkCtx ctx;
-  if (!sw_accel::InitSolidBlitter(
-          paint.GetBlendMode(), src_pm, bitmap_->GetPixelAddr(),
-          bitmap_->RowBytes(), static_cast<int32_t>(bitmap_->Width()),
-          static_cast<int32_t>(bitmap_->Height()), &ctx.blitter)) {
+  if (!sw_accel::InitSolidBlitter(paint.GetBlendMode(), src_pm,
+                                  bitmap_->GetPixelAddr(), bitmap_->RowBytes(),
+                                  static_cast<int32_t>(bitmap_->Width()),
+                                  static_cast<int32_t>(bitmap_->Height()),
+                                  AccelDstIsBGRA(bitmap_), &ctx.blitter)) {
     return false;
   }
   if (ctx.blitter.is_noop) {
@@ -568,9 +587,9 @@ void SWCanvas::BlendSpans(std::vector<Span> spans, Rect const& bounds,
     shape.blend = paint.GetBlendMode();
     shape.stroke = stroke;
     shape.clip = CurrentState()->clip;
-    if (!paint.GetShader() &&
+    if (!paint.GetShader() && SWRenderTarget::IsWritable(bitmap_) &&
         bitmap_->GetAlphaType() == AlphaType::kPremul_AlphaType &&
-        bitmap_->GetColorType() == ColorType::kRGBA
+        IsRGBAOrBGRA(bitmap_->GetColorType())
 #ifdef SKITY_SW_ACCEL
         && sw_accel::SupportsSolidMode(paint.GetBlendMode())
 #endif
@@ -827,14 +846,15 @@ void SWCanvas::BlendGlyphMaskWindow(
         blended = sw_accel::BlendMaskRect(
             blend, color_pm, global_alpha, bitmap_addr, row_bytes, surface_w,
             surface_h, x, y, combined, static_cast<size_t>(width), width,
-            height);
+            height, bitmap_->GetColorType() == ColorType::kBGRA);
       }
       if (!blended)
 #endif
       {
         BlendGlyphMaskRect(combined, static_cast<size_t>(width), x, y, width,
                            height, bitmap_addr, row_bytes, surface_w, surface_h,
-                           color_pm, global_alpha, blend);
+                           color_pm, global_alpha, blend,
+                           bitmap_->GetColorType() == ColorType::kBGRA);
       }
     } else {
       std::vector<uint8_t> combined(static_cast<size_t>(width));
@@ -860,14 +880,16 @@ void SWCanvas::BlendGlyphMaskWindow(
         if (use_accel) {
           blended = sw_accel::BlendMaskRect(
               blend, color_pm, global_alpha, bitmap_addr, row_bytes, surface_w,
-              surface_h, x, row, combined.data(), width, width, 1);
+              surface_h, x, row, combined.data(), width, width, 1,
+              bitmap_->GetColorType() == ColorType::kBGRA);
         }
         if (!blended)
 #endif
         {
           BlendGlyphMaskRect(combined.data(), width, x, row, width, 1,
                              bitmap_addr, row_bytes, surface_w, surface_h,
-                             color_pm, global_alpha, blend);
+                             color_pm, global_alpha, blend,
+                             bitmap_->GetColorType() == ColorType::kBGRA);
         }
       }
     }
@@ -877,14 +899,16 @@ void SWCanvas::BlendGlyphMaskWindow(
     if (context_->AccelEnabled()) {
       blended = sw_accel::BlendMaskRect(
           blend, color_pm, global_alpha, bitmap_addr, row_bytes, surface_w,
-          surface_h, x, y, mask, stride, width, height);
+          surface_h, x, y, mask, stride, width, height,
+          bitmap_->GetColorType() == ColorType::kBGRA);
     }
     if (!blended)
 #endif
     {
       BlendGlyphMaskRect(mask, stride, x, y, width, height, bitmap_addr,
                          row_bytes, surface_w, surface_h, color_pm,
-                         global_alpha, blend);
+                         global_alpha, blend,
+                         bitmap_->GetColorType() == ColorType::kBGRA);
     }
   }
 }
@@ -909,11 +933,12 @@ void SWCanvas::BlendShapeTaskSlice(ShapeBlendTask const& shape,
       }
     }
 #ifdef SKITY_SW_ACCEL
-    if (context_->AccelEnabled() &&
-        sw_accel::FillSolidSpans(
-            shape.blend, shape.solid_pm, bitmap_->GetPixelAddr(),
-            bitmap_->RowBytes(), static_cast<int32_t>(bitmap_->Width()),
-            static_cast<int32_t>(bitmap_->Height()), spans, count)) {
+    if (context_->AccelEnabled() && SWRenderTarget::IsWritable(bitmap_) &&
+        sw_accel::FillSolidSpans(shape.blend, shape.solid_pm,
+                                 bitmap_->GetPixelAddr(), bitmap_->RowBytes(),
+                                 static_cast<int32_t>(bitmap_->Width()),
+                                 static_cast<int32_t>(bitmap_->Height()), spans,
+                                 count, AccelDstIsBGRA(bitmap_))) {
       return;
     }
 #endif
@@ -1194,10 +1219,8 @@ void SWCanvas::OnDrawRect(const Rect& rect, const Paint& paint) {
 
 #ifdef SKITY_SW_ACCEL
   if (!ShouldCaptureBlend() && !paint.GetShader() && context_->AccelEnabled() &&
-      (!clip || clip->opaque) &&
-      sw_accel::SupportsSolidMode(paint.GetBlendMode()) &&
-      bitmap_->GetAlphaType() == AlphaType::kPremul_AlphaType &&
-      bitmap_->GetColorType() == ColorType::kRGBA) {
+      (!clip || clip->opaque) && AccelWritableSurface(bitmap_) &&
+      sw_accel::SupportsSolidMode(paint.GetBlendMode())) {
     const uint32_t src_pm = ResolveSolidPMColor(paint, false, bitmap_);
     const int32_t rect_w = x1 - x0;
     const int32_t rect_h = y1 - y0;
@@ -1219,17 +1242,18 @@ void SWCanvas::OnDrawRect(const Rect& rect, const Paint& paint) {
             y0 + static_cast<int32_t>(
                      (static_cast<int64_t>(rect_h) * (index + 1)) / jobs);
         if (strip_y0 < strip_y1) {
-          sw_accel::FillSolidRect(paint.GetBlendMode(), src_pm,
-                                  bitmap_->GetPixelAddr(), bitmap_->RowBytes(),
-                                  surf_w, surf_h, x0, strip_y0, rect_w,
-                                  strip_y1 - strip_y0);
+          sw_accel::FillSolidRect(
+              paint.GetBlendMode(), src_pm, bitmap_->GetPixelAddr(),
+              bitmap_->RowBytes(), surf_w, surf_h, x0, strip_y0, rect_w,
+              strip_y1 - strip_y0, bitmap_->GetColorType() == ColorType::kBGRA);
         }
       });
       return;
     }
     if (sw_accel::FillSolidRect(paint.GetBlendMode(), src_pm,
                                 bitmap_->GetPixelAddr(), bitmap_->RowBytes(),
-                                surf_w, surf_h, x0, y0, rect_w, rect_h)) {
+                                surf_w, surf_h, x0, y0, rect_w, rect_h,
+                                bitmap_->GetColorType() == ColorType::kBGRA)) {
       return;
     }
   }
@@ -1289,10 +1313,8 @@ void SWCanvas::OnDrawPaint(const Paint& paint) {
 
 #ifdef SKITY_SW_ACCEL
   if (!paint.GetShader() && context_->AccelEnabled() &&
-      (!clip || clip->opaque) &&
-      sw_accel::SupportsSolidMode(paint.GetBlendMode()) &&
-      bitmap_->GetAlphaType() == AlphaType::kPremul_AlphaType &&
-      bitmap_->GetColorType() == ColorType::kRGBA) {
+      (!clip || clip->opaque) && AccelWritableSurface(bitmap_) &&
+      sw_accel::SupportsSolidMode(paint.GetBlendMode())) {
     const uint32_t src_pm = ResolveSolidPMColor(paint, false, bitmap_);
     const int32_t rect_w = x1 - x0;
     const int32_t rect_h = y1 - y0;
@@ -1314,17 +1336,18 @@ void SWCanvas::OnDrawPaint(const Paint& paint) {
             y0 + static_cast<int32_t>(
                      (static_cast<int64_t>(rect_h) * (index + 1)) / jobs);
         if (strip_y0 < strip_y1) {
-          sw_accel::FillSolidRect(paint.GetBlendMode(), src_pm,
-                                  bitmap_->GetPixelAddr(), bitmap_->RowBytes(),
-                                  surf_w, surf_h, x0, strip_y0, rect_w,
-                                  strip_y1 - strip_y0);
+          sw_accel::FillSolidRect(
+              paint.GetBlendMode(), src_pm, bitmap_->GetPixelAddr(),
+              bitmap_->RowBytes(), surf_w, surf_h, x0, strip_y0, rect_w,
+              strip_y1 - strip_y0, bitmap_->GetColorType() == ColorType::kBGRA);
         }
       });
       return;
     }
     if (sw_accel::FillSolidRect(paint.GetBlendMode(), src_pm,
                                 bitmap_->GetPixelAddr(), bitmap_->RowBytes(),
-                                surf_w, surf_h, x0, y0, rect_w, rect_h)) {
+                                surf_w, surf_h, x0, y0, rect_w, rect_h,
+                                bitmap_->GetColorType() == ColorType::kBGRA)) {
       return;
     }
   }
@@ -1540,8 +1563,10 @@ void SWCanvas::FillGlyphs(uint32_t count, const GlyphID* glyphs,
   // through the blit window, run-encoded clips through per-row staging.
   const bool mask_eligible =
       paint.GetShader() == nullptr && paint.GetColorFilter() == nullptr &&
+      SWRenderTarget::IsWritable(bitmap_) &&
       bitmap_->GetAlphaType() == AlphaType::kPremul_AlphaType &&
-      bitmap_->GetColorType() == ColorType::kRGBA;
+      (bitmap_->GetColorType() == ColorType::kRGBA ||
+       bitmap_->GetColorType() == ColorType::kBGRA);
 
   const Matrix ctm = CurrentTransform();
   const Matrix22 transform22{ctm.GetScaleX(), ctm.GetSkewX(), ctm.GetSkewY(),
