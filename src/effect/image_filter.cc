@@ -468,6 +468,46 @@ static void morph(const PMColor* src, PMColor* dst, int radius, int width,
   }
 }
 
+// Runs one morphology pass through the SW accelerator when the source rides
+// a 4-byte buffer and accel is on. The pass is a per-byte-channel
+// clamped-window min / max, so the kernel is bit-exact with the scalar proc
+// whatever the channel order or alpha type; the scalar procs below stay as
+// the fallback (and the reference).
+static void RunMorphPass(MorphologyImageFilter::Proc proc, bool vertical,
+                         bool dilate, const Bitmap& src, Bitmap* dst,
+                         float radiusf, const Rect& bounds) {
+  const int radius = static_cast<int>(radiusf);
+#if defined(SKITY_CPU) && defined(SKITY_SW_ACCEL)
+  const ColorType color_type = src.GetColorType();
+  if ((color_type == ColorType::kRGBA || color_type == ColorType::kBGRA) &&
+      SWContext::Get()->AccelEnabled()) {
+    const int32_t width = static_cast<int32_t>(bounds.Width());
+    const int32_t height = static_cast<int32_t>(bounds.Height());
+    bool accelerated = false;
+    if (vertical) {
+      accelerated = sw_accel::MorphVerticalRows(
+          src.GetPixelAddr(), src.GetPixmap()->RowBytes(), dst->GetPixelAddr(),
+          dst->GetPixmap()->RowBytes(), width, height, radius, dilate, 0,
+          width * 4);
+    } else {
+      accelerated = sw_accel::MorphHorizontalRows(
+          src.GetPixelAddr(), src.GetPixmap()->RowBytes(), dst->GetPixelAddr(),
+          dst->GetPixmap()->RowBytes(), width, height, radius, dilate, 0,
+          height);
+    }
+    if (accelerated) {
+      return;
+    }
+  }
+#endif
+  if (vertical) {
+    call_proc_Y(proc, reinterpret_cast<const PMColor*>(src.GetPixelAddr()),
+                src.GetPixmap()->RowBytes() / 4, dst, radius, bounds);
+  } else {
+    call_proc_X(proc, src, dst, radius, bounds);
+  }
+}
+
 void MorphologyImageFilter::OnFilter(Canvas* canvas, Bitmap& bitmap,
                                      const Rect& filter_bounds,
                                      const Paint& paint) const {
@@ -482,26 +522,23 @@ void MorphologyImageFilter::OnFilter(Canvas* canvas, Bitmap& bitmap,
     procX = &morph<ImageFilterType::kErode, MorphDirection::kX>;
     procY = &morph<ImageFilterType::kErode, MorphDirection::kY>;
   }
+  const bool dilate = ImageFilterType::kDilate == GetType();
 
   Rect src_bounds = Rect::MakeWH(filter_bounds.Width(), filter_bounds.Height());
   if (radius_x_ > 0 && radius_y_ > 0) {
     Bitmap tmp(filter_bounds.Width(), filter_bounds.Height(),
                AlphaType::kPremul_AlphaType);
 
-    call_proc_X(procX, bitmap, &tmp, radius_x_, src_bounds);
+    RunMorphPass(procX, false, dilate, bitmap, &tmp, radius_x_, src_bounds);
     Rect tmp_bounds = Rect::MakeWH(src_bounds.Width(), src_bounds.Height());
-    call_proc_Y(procY, (const skity::PMColor*)tmp.GetPixelAddr(),
-                tmp.GetPixmap()->RowBytes() / 4, &filtered_bitmap, radius_y_,
-                tmp_bounds);
+    RunMorphPass(procY, true, dilate, tmp, &filtered_bitmap, radius_y_,
+                 tmp_bounds);
   } else if (radius_x_ > 0) {
-    call_proc_X(procX, bitmap, &filtered_bitmap, radius_x_, src_bounds);
+    RunMorphPass(procX, false, dilate, bitmap, &filtered_bitmap, radius_x_,
+                 src_bounds);
   } else if (radius_y_ > 0) {
-    auto src_addr = reinterpret_cast<const skity::PMColor*>(
-        bitmap.GetPixelAddr() +
-        int32_t(src_bounds.Top()) * bitmap.GetPixmap()->RowBytes() +
-        int32_t(src_bounds.Left()) * 4);
-    call_proc_Y(procY, src_addr, bitmap.GetPixmap()->RowBytes() / 4,
-                &filtered_bitmap, radius_y_, src_bounds);
+    RunMorphPass(procY, true, dilate, bitmap, &filtered_bitmap, radius_y_,
+                 src_bounds);
   }
 
   canvas->DrawImage(Image::MakeImage(filtered_bitmap.GetPixmap()),

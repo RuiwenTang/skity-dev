@@ -508,6 +508,60 @@ static void BM_SWStackBlurParallel(benchmark::State& state) {
   ctx->SetParallelEnabled(prev);
 }
 BENCHMARK(BM_SWStackBlurParallel)->Unit(benchmark::kMicrosecond);
+
+// Morphology through the full MorphologyImageFilter::OnFilter chain: the
+// draw rasterizes the enlarged bounds, runs the X pass into a temp bitmap
+// and the Y pass into the result. Radius 3 rides the padded brute-force
+// sweep, radius 15 the dyadic levels (past every vector length this repo
+// builds); the Legacy twins run the scalar morph<> procs in the same binary.
+static void RunMorphologyScene(benchmark::State& state, float radius,
+                               bool dilate) {
+  skity::Bitmap bitmap(256, 256, skity::AlphaType::kPremul_AlphaType);
+  auto canvas = skity::Canvas::MakeSoftwareCanvas(&bitmap);
+  skity::Paint bg;
+  bg.SetColor(skity::Color_WHITE);
+  canvas->DrawPaint(bg);
+  skity::Paint paint;
+  paint.SetColor(skity::ColorSetARGB(255, 200, 40, 80));
+  paint.SetImageFilter(dilate ? skity::ImageFilters::Dilate(radius, radius)
+                              : skity::ImageFilters::Erode(radius, radius));
+  for (auto _ : state) {
+    canvas->DrawRect(skity::Rect::MakeXYWH(28, 28, 200, 200), paint);
+  }
+}
+
+static void BM_SWMorphDilateR3(benchmark::State& state) {
+  RunMorphologyScene(state, 3.f, true);
+}
+BENCHMARK(BM_SWMorphDilateR3)->Unit(benchmark::kMicrosecond);
+
+static void BM_SWMorphDilateR3Legacy(benchmark::State& state) {
+  AccelToggle toggle(false);
+  RunMorphologyScene(state, 3.f, true);
+}
+BENCHMARK(BM_SWMorphDilateR3Legacy)->Unit(benchmark::kMicrosecond);
+
+static void BM_SWMorphDilateR15(benchmark::State& state) {
+  RunMorphologyScene(state, 15.f, true);
+}
+BENCHMARK(BM_SWMorphDilateR15)->Unit(benchmark::kMicrosecond);
+
+static void BM_SWMorphDilateR15Legacy(benchmark::State& state) {
+  AccelToggle toggle(false);
+  RunMorphologyScene(state, 15.f, true);
+}
+BENCHMARK(BM_SWMorphDilateR15Legacy)->Unit(benchmark::kMicrosecond);
+
+static void BM_SWMorphErodeR15(benchmark::State& state) {
+  RunMorphologyScene(state, 15.f, false);
+}
+BENCHMARK(BM_SWMorphErodeR15)->Unit(benchmark::kMicrosecond);
+
+static void BM_SWMorphErodeR15Legacy(benchmark::State& state) {
+  AccelToggle toggle(false);
+  RunMorphologyScene(state, 15.f, false);
+}
+BENCHMARK(BM_SWMorphErodeR15Legacy)->Unit(benchmark::kMicrosecond);
 #endif
 
 // Down-scaled linear sampling: the fetch costs per pixel, not per source

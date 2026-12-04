@@ -1728,6 +1728,57 @@ tiger,与本改动无关);cpplint + clang-format 通过。
 行 lerp);Web 端 GenerateMipmaps stub;C API 未暴露
 MakeMipmappedImage(需要时补)。
 
+### morphology SIMD 加速闭环(2026-12-04,Erode/Dilate)
+
+DropShadow tint 收尾后 effect 层最后一个全标量热路径(c79084aa
+登记的遗留项):`MorphologyImageFilter::OnFilter` 的两个 `morph<>`
+方向 pass 原为 O(w·h·(2r+1)) 逐像素暴力滑窗。本次以两个 Highway
+内核替换,**输出与标量逐位一致**(min/max 幂等+交换+结合,与窗口
+求值分解无关;clamp-to-edge/窗口收缩/identity 填充三者对 min/max
+等价):
+
+- **字节域内核**:逐通道 byte min/max 与通道序/字序无关 →
+  X pass 把行视为 `4w` 字节序列,窗口=4 对齐字节段
+  `[4i, 4i+8r+4)`,按 4 字节步进取 tap(逐字节窗口≡逐通道窗口);
+  Y pass 逐字节列独立,跨 x 向量化(每 lane 一列),块扫描沿行循环
+  方向、零 lane shuffle。
+- **X 大窗口用 dyadic tap 分解而非 van Herk**:字节交错行上
+  van Herk 的块扫描是"连续字节"语义,而通道感知窗口是 stride-4
+  tap 序列——寄存器内扫描需按 4 字节粒度位移+identity blend+按
+  residue 的跨向量 carry,机构复杂易错(实现中已验证此路翻车);
+  dyadic 则纯 shifted-load:level t[s]=起点 s 的 2^t 连续像素(同
+  通道)之 op,每级一遍 doubling(`op(prev[s], prev[s+4·2^{t-1}])`),
+  输出按 2r+1 的二进制分解拼 popcount(2r+1) 个 power-of-two run,
+  每像素 O(log r),任意半径精确。小窗口(taps·4 ≤ 2·vl)走
+  identity-pad staging 暴力路径(零边界分支,小半径比分解更快)。
+- **入口**:`MorphHorizontalRows/MorphVerticalRows`(镜像 StackBlur
+  的行/字节列范围参数,分带并行留口本轮单线程);radius 入口内
+  clamp 到 extent-1 镜像标量,radius≤0/退化 extent/超大半径
+  (>2^20)或 scratch 越界一律 return false 回标量。
+- **接入**:`MorphologyImageFilter::OnFilter` 三分支统一走
+  `RunMorphPass` helper——`#if SKITY_CPU && SKITY_SW_ACCEL` 下
+  gate(RGBA/BGRA + AccelEnabled)调 accel,失败回原
+  `call_proc_X/Y` 标量链(保留为逐位参考);GPU 端不实现形态学
+  (hw_filters 透传),本轮不涉及。
+- **fuse**:`ValidateMorphology` 入 ValidateOnce 链——双方向×双
+  类型×半径 {1,2,3,5,8,17,40,≥extent}×尺寸 {2..73}(跨向量与
+  尾)对暴力标量参考,任一 mismatch 全局关 accel。
+
+**实测**(arm64 NEON,256×256 画布 200×200 矩形过完整 OnFilter 链,
+`BM_SWMorph*` vs `*_Legacy`):Dilate r=3(暴力路径)729→101μs
+(**7.2×**);Dilate r=15(dyadic)2183→138μs(**15.8×**);Erode
+r=15 2543→140μs(**18.2×**)。
+
+**测试**:`SWAccel.MorphRowsMatchScalarChain`(双方向×双类型×
+半径/尺寸 sweep 含 clamp、行/列范围参数只写指定带、退化请求
+return false)+ `SWAccel.MorphologyCanvasAccelMatchesLegacy`
+(端到端 accel 开/关逐位,含 0.5 小数半径截断路径);golden 零新增
+(逐位等价改动,GPU 端本就透传)。
+
+**遗留登记**:SWThreadPool 分带并行(入口范围参数已就位,照抄
+SWStackBlur::Blur 的行带/列带模式即可);morphology 无 golden
+基线(如需锁定跨端行为可后补 software-only 用例)。
+
 ## 7. 性能预期(机制推算,待 M1 实测校准)
 
 > **校准状态(2026-11)**:以下为开工前的机制推算,现在有实测锚点了。

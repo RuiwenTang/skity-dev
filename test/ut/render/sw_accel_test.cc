@@ -3073,6 +3073,192 @@ TEST(SWAccel, DropShadowCanvasAccelMatchesLegacy) {
   }
 }
 
+// Scalar mirror of the morph<> procs: per-byte-channel clamped-window
+// min / max with the radius clamped to the pass extent - 1.
+static void ReferenceMorph(const uint8_t* src, size_t src_stride, uint8_t* dst,
+                           size_t dst_stride, int32_t width, int32_t height,
+                           int32_t radius, bool vertical, bool dilate) {
+  const int32_t extent = vertical ? height : width;
+  const int32_t r = radius < extent - 1 ? radius : extent - 1;
+  for (int32_t y = 0; y < height; y++) {
+    for (int32_t x = 0; x < width; x++) {
+      uint8_t px[4];
+      for (int32_t c = 0; c < 4; c++) {
+        int32_t acc = dilate ? 0 : 255;
+        const int32_t center = vertical ? y : x;
+        const int32_t lo = center - r > 0 ? center - r : 0;
+        const int32_t hi = center + r < extent - 1 ? center + r : extent - 1;
+        for (int32_t t = lo; t <= hi; t++) {
+          const size_t tx =
+              vertical ? static_cast<size_t>(x) : static_cast<size_t>(t);
+          const size_t ty =
+              vertical ? static_cast<size_t>(t) : static_cast<size_t>(y);
+          const int32_t v =
+              src[ty * src_stride + tx * 4 + static_cast<size_t>(c)];
+          acc = dilate ? (v > acc ? v : acc) : (v < acc ? v : acc);
+        }
+        px[c] = static_cast<uint8_t>(acc);
+      }
+      memcpy(dst + static_cast<size_t>(y) * dst_stride +
+                 static_cast<size_t>(x) * 4,
+             px, 4);
+    }
+  }
+}
+
+// Both morphology kernels against the scalar morph<> chain: erode and
+// dilate, radii across the padded brute-force sweep and the dyadic levels
+// (17/40 push the window past every vector length this repo builds), sizes
+// across the vector and tail, radius >= extent clamping, and the row/column
+// range parameters leaving the rest of the buffer untouched. Bit-exact.
+TEST(SWAccel, MorphRowsMatchScalarChain) {
+  ASSERT_TRUE(skity::sw_accel::Validate());
+  constexpr int32_t kW = 73;
+  constexpr int32_t kH = 37;
+  uint32_t state = 0x2f6a91c7u;
+  std::vector<uint8_t> src(static_cast<size_t>(kW) * kH * 4);
+  for (auto& b : src) {
+    b = static_cast<uint8_t>(NextRandom(state) & 0xff);
+    if ((NextRandom(state) % 16) == 0) {
+      b = NextRandom(state) & 1 ? 0 : 255;  // identity extremes in the data
+    }
+  }
+
+  std::vector<uint8_t> expect(src.size());
+  std::vector<uint8_t> actual(src.size());
+  for (bool dilate : {false, true}) {
+    for (int32_t radius : {1, 2, 3, 5, 7, 15, 40, kW, kH + 5}) {
+      for (int32_t w : {2, 3, 9, 16, 31, kW}) {
+        for (int32_t h : {2, 5, kH}) {
+          const size_t stride = static_cast<size_t>(w) * 4;
+          ReferenceMorph(src.data(), stride, expect.data(), stride, w, h,
+                         radius, false, dilate);
+          memset(actual.data(), 0xcc, actual.size());
+          ASSERT_TRUE(skity::sw_accel::MorphHorizontalRows(
+              src.data(), stride, actual.data(), stride, w, h, radius, dilate,
+              0, h))
+              << "dilate " << dilate << " radius " << radius << " " << w << "x"
+              << h;
+          for (int32_t y = 0; y < h; y++) {
+            for (size_t i = 0; i < stride; i++) {
+              ASSERT_EQ(expect[static_cast<size_t>(y) * stride + i],
+                        actual[static_cast<size_t>(y) * stride + i])
+                  << "dilate " << dilate << " radius " << radius << " " << w
+                  << "x" << h << " byte " << i << " row " << y;
+            }
+          }
+
+          ReferenceMorph(src.data(), stride, expect.data(), stride, w, h,
+                         radius, true, dilate);
+          memset(actual.data(), 0xcc, actual.size());
+          ASSERT_TRUE(skity::sw_accel::MorphVerticalRows(
+              src.data(), stride, actual.data(), stride, w, h, radius, dilate,
+              0, w * 4))
+              << "dilate " << dilate << " radius " << radius << " " << w << "x"
+              << h;
+          for (int32_t y = 0; y < h; y++) {
+            for (size_t i = 0; i < stride; i++) {
+              ASSERT_EQ(expect[static_cast<size_t>(y) * stride + i],
+                        actual[static_cast<size_t>(y) * stride + i])
+                  << "dilate " << dilate << " radius " << radius << " " << w
+                  << "x" << h << " byte " << i << " row " << y;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Range parameters: rows [1, h) and byte columns [4, stride) are
+  // rewritten, the rest of the buffer keeps its fill.
+  const int32_t w = 21;
+  const int32_t h = 11;
+  const size_t stride = static_cast<size_t>(w) * 4;
+  ReferenceMorph(src.data(), stride, expect.data(), stride, w, h, 3, false,
+                 true);
+  memset(actual.data(), 0xcc, actual.size());
+  ASSERT_TRUE(skity::sw_accel::MorphHorizontalRows(
+      src.data(), stride, actual.data(), stride, w, h, 3, true, 1, h));
+  for (int32_t y = 0; y < h; y++) {
+    for (size_t i = 0; i < stride; i++) {
+      const uint8_t want =
+          y == 0 ? 0xcc : expect[static_cast<size_t>(y) * stride + i];
+      ASSERT_EQ(want, actual[static_cast<size_t>(y) * stride + i])
+          << "row range byte " << i << " row " << y;
+    }
+  }
+  ReferenceMorph(src.data(), stride, expect.data(), stride, w, h, 3, true,
+                 false);
+  memset(actual.data(), 0xcc, actual.size());
+  ASSERT_TRUE(skity::sw_accel::MorphVerticalRows(
+      src.data(), stride, actual.data(), stride, w, h, 3, false, 4, stride));
+  for (int32_t y = 0; y < h; y++) {
+    for (size_t i = 0; i < stride; i++) {
+      const uint8_t want =
+          i < 4 ? 0xcc : expect[static_cast<size_t>(y) * stride + i];
+      ASSERT_EQ(want, actual[static_cast<size_t>(y) * stride + i])
+          << "column range byte " << i << " row " << y;
+    }
+  }
+
+  // Degenerate requests hand control back to the caller: radius 0 and a
+  // single-pixel pass extent are the scalar procs' identity cases.
+  EXPECT_FALSE(skity::sw_accel::MorphHorizontalRows(
+      src.data(), stride, actual.data(), stride, w, h, 0, true, 0, h));
+  EXPECT_FALSE(skity::sw_accel::MorphHorizontalRows(
+      src.data(), stride, actual.data(), stride, 1, h, 3, true, 0, h));
+  EXPECT_FALSE(skity::sw_accel::MorphVerticalRows(
+      src.data(), stride, actual.data(), stride, w, 1, 3, true, 0, 4));
+}
+
+// End-to-end A/B: the whole MorphologyImageFilter chain (X pass, tmp, Y
+// pass, the DrawImage composite) renders identically with the accelerator on
+// and off, including the fractional radius that truncates the X pass to a
+// scalar identity copy.
+static void DrawMorphologyScene(skity::Canvas* canvas) {
+  skity::Paint bg;
+  bg.SetColor(skity::ColorSetARGB(255, 28, 28, 34));
+  canvas->DrawRect(skity::Rect::MakeWH(96, 72), bg);
+
+  skity::Paint paint;
+  paint.SetAntiAlias(true);
+  paint.SetColor(skity::ColorSetARGB(255, 220, 60, 60));
+  paint.SetImageFilter(skity::ImageFilters::Dilate(3.f, 5.f));
+  canvas->DrawRect(skity::Rect::MakeXYWH(8, 8, 40, 28), paint);
+
+  paint.SetImageFilter(skity::ImageFilters::Erode(4.f, 2.f));
+  paint.SetColor(skity::ColorSetARGB(255, 40, 180, 90));
+  canvas->DrawCircle(62, 44, 18, paint);
+
+  // radius 0.5 truncates to an identity X pass; only the Y pass filters.
+  paint.SetImageFilter(skity::ImageFilters::Dilate(0.5f, 3.f));
+  paint.SetColor(skity::ColorSetARGB(200, 200, 160, 30));
+  canvas->DrawRect(skity::Rect::MakeXYWH(52, 8, 36, 20), paint);
+}
+
+TEST(SWAccel, MorphologyCanvasAccelMatchesLegacy) {
+  constexpr int32_t kW = 96;
+  constexpr int32_t kH = 72;
+
+  skity::sw_accel::SetEnabled(false);
+  skity::Bitmap legacy(kW, kH, skity::AlphaType::kPremul_AlphaType);
+  auto legacy_canvas = skity::Canvas::MakeSoftwareCanvas(&legacy);
+  DrawMorphologyScene(legacy_canvas.get());
+  skity::sw_accel::SetEnabled(true);
+
+  skity::Bitmap accel(kW, kH, skity::AlphaType::kPremul_AlphaType);
+  auto accel_canvas = skity::Canvas::MakeSoftwareCanvas(&accel);
+  DrawMorphologyScene(accel_canvas.get());
+
+  const uint32_t* lp = reinterpret_cast<const uint32_t*>(legacy.GetPixelAddr());
+  const uint32_t* ap = reinterpret_cast<const uint32_t*>(accel.GetPixelAddr());
+  for (size_t i = 0; i < static_cast<size_t>(kW) * kH; i++) {
+    ASSERT_EQ(lp[i], ap[i])
+        << "pixel " << i << " (x " << (i % kW) << ", y " << (i / kW) << ")"
+        << std::hex << ": legacy " << lp[i] << " accel " << ap[i];
+  }
+}
+
 TEST(SWAccel, CoverageOpsAndSolidBlitterMatchScalar) {
   ASSERT_TRUE(skity::sw_accel::Validate());
   uint32_t state = 0x71e29b41u;

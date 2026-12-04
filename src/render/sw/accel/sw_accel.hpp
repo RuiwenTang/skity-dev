@@ -438,6 +438,31 @@ bool StackBlurVertical(uint8_t* dst, size_t row_bytes, int32_t width,
 bool TintShadowRows(uint8_t* dst_base, size_t row_bytes, int32_t width,
                     int32_t height, uint32_t shadow_color);
 
+// Separable morphology (ImageFilters::Erode / Dilate) over 4-byte-per-pixel
+// buffers (RGBA or BGRA, any alpha type - the operation is a per-byte-channel
+// clamped-window min / max, so channel order never matters): MorphHorizontal
+// rewrites rows [y_begin, y_end) with the radius-pixel window along x,
+// MorphVertical rewrites byte columns [x_begin, x_end) (in bytes, i.e. the
+// row spans width * 4) with the window along y. Bit-exact with the scalar
+// morph<> loop: min / max are idempotent and order-independent, so the
+// clamped window evaluates identically through the kernel's padded
+// brute-force sweep (small windows) or its dyadic power-of-two tap runs
+// (large windows, O(log radius) per pixel). radius is clamped to the pass
+// extent - 1 like the scalar loop; radius <= 0 or a degenerate extent
+// returns false. Like FillSolidSpans, the caller must gate on
+// SWContext::AccelEnabled() first; returns false (without touching pixels)
+// on invalid input or when the accelerator is unavailable (Validate fuse),
+// in which case the caller runs its scalar procs.
+bool MorphHorizontalRows(const uint8_t* src, size_t src_row_bytes, uint8_t* dst,
+                         size_t dst_row_bytes, int32_t width, int32_t height,
+                         int32_t radius, bool dilate, int32_t y_begin,
+                         int32_t y_end);
+
+bool MorphVerticalRows(const uint8_t* src, size_t src_row_bytes, uint8_t* dst,
+                       size_t dst_row_bytes, int32_t width, int32_t height,
+                       int32_t radius, bool dilate, int32_t x_begin,
+                       int32_t x_end);
+
 }  // namespace sw_accel
 }  // namespace skity
 
