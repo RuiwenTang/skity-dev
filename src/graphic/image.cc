@@ -190,14 +190,18 @@ class TextureImage : public Image {
 
 class PixmapImage : public Image {
  public:
-  explicit PixmapImage(std::shared_ptr<Pixmap> pixmap)
-      : Image(pixmap->GetColorSpace()), pixmap_(std::move(pixmap)) {
+  explicit PixmapImage(std::shared_ptr<Pixmap> pixmap, bool mipmapped = false)
+      : Image(pixmap->GetColorSpace()),
+        pixmap_(std::move(pixmap)),
+        mipmapped_(mipmapped) {
     assert(pixmap_ != nullptr);
   }
 
   ~PixmapImage() override = default;
 
   bool IsTextureBackend() const override { return false; }
+
+  bool IsMipmapped() const override { return mipmapped_; }
 
   const std::shared_ptr<Texture>* GetTexture() const override {
     return nullptr;
@@ -220,6 +224,7 @@ class PixmapImage : public Image {
 
  private:
   std::shared_ptr<Pixmap> pixmap_;
+  bool mipmapped_ = false;
 };
 
 std::shared_ptr<Image> Image::MakeHWImage(std::shared_ptr<Texture> texture) {
@@ -245,6 +250,34 @@ std::shared_ptr<Image> Image::MakeImage(std::shared_ptr<Pixmap> pixmap,
   } else {
     return std::shared_ptr<Image>(new PixmapImage(pixmap));
   }
+}
+
+std::shared_ptr<Image> Image::MakeMipmappedImage(std::shared_ptr<Pixmap> pixmap,
+                                                 GPUContext* context) {
+  if (context) {
+    auto color_space = pixmap->GetColorSpace();
+    // The descriptor path is the only creation route that can ask for mip
+    // levels: TextureManager::UploadTextureImage reads mipmapped from the
+    // texture, allocates the level storage and runs the GenerateMipmaps
+    // blit pass at deferred-upload time (level count 0 lets the backend
+    // pick the full chain).
+    TextureDescriptor descriptor;
+    descriptor.format = Texture::FormatFromColorType(pixmap->GetColorType());
+    descriptor.width = pixmap->Width();
+    descriptor.height = pixmap->Height();
+    descriptor.alpha_type = pixmap->GetAlphaType();
+    descriptor.mipmapped = true;
+    auto texture = context->CreateTextureWithDesc(&descriptor);
+    if (texture == nullptr) {
+      return nullptr;
+    }
+    texture->DeferredUploadImage(std::move(pixmap));
+    return std::shared_ptr<Image>(new TextureImage(texture, color_space));
+  }
+  // The CPU chain builds lazily on the first minified draw (the software
+  // renderer's mipmap cache keys on this pixmap); the flag only records
+  // the opt-in.
+  return std::shared_ptr<Image>(new PixmapImage(pixmap, /*mipmapped=*/true));
 }
 
 std::shared_ptr<DeferredTextureImage> Image::MakeDeferredTextureImage(

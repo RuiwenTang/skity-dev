@@ -87,6 +87,7 @@ constexpr char kSoftwareGoldenFilter[] =
     "ImageGolden.ShaderTileModesLinear:"
     "ImageGolden.ShaderTileModesNearest:"
     "ImageGolden.NearestPaintColorFilter:"
+    "ImageGolden.MipmapMinifyCheckerboard:"
     "ImageFilterGolden.Matrix_translate_50_50:"
     "ImageFilterGolden.RotateMatrix_10_deg_50_50:"
     "ImageFilterGolden.ComposeBlurMatrix:"

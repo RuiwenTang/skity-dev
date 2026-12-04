@@ -1697,6 +1697,52 @@ TEST(SWAccel, ImageCanvasAccelMatchesLegacy) {
   }
 }
 
+// The mipmap nearest-level pick rides the accelerated image path unchanged:
+// the resolved level swaps texels/dims before the params are built (uv is
+// level-independent), so both arms must agree to the bit at any minify
+// factor. 4x shrinks the 64px checker two levels down.
+TEST(SWAccel, MipmapNearestCanvasAccelMatchesLegacy) {
+  constexpr int32_t kSrc = 64;
+  constexpr int32_t kDst = 16;
+  skity::Bitmap checker(kSrc, kSrc, skity::AlphaType::kPremul_AlphaType);
+  for (int32_t y = 0; y < kSrc; y++) {
+    for (int32_t x = 0; x < kSrc; x++) {
+      const bool red = ((x / 2) + (y / 2)) % 2 == 0;
+      checker.SetPixel(x, y, red ? skity::Color_RED : skity::Color_BLUE);
+    }
+  }
+  const skity::SamplingOptions sampling{skity::FilterMode::kLinear,
+                                        skity::MipmapMode::kNearest};
+  const auto image = skity::Image::MakeMipmappedImage(checker.GetPixmap());
+  ASSERT_TRUE(image->IsMipmapped());
+
+  auto draw_scene = [&](skity::Canvas* canvas) {
+    canvas->DrawImage(image, skity::Rect::MakeWH(kDst, kDst), sampling,
+                      nullptr);
+    // A second panel at 8x minify (three levels down) exercises another pick.
+    canvas->DrawImage(image, skity::Rect::MakeXYWH(kDst, 0, kDst / 2, kDst / 2),
+                      sampling, nullptr);
+  };
+
+  skity::sw_accel::SetEnabled(false);
+  skity::Bitmap legacy(kDst * 2, kDst * 2, skity::AlphaType::kPremul_AlphaType);
+  auto legacy_canvas = skity::Canvas::MakeSoftwareCanvas(&legacy);
+  draw_scene(legacy_canvas.get());
+  skity::sw_accel::SetEnabled(true);
+
+  skity::Bitmap accel(kDst * 2, kDst * 2, skity::AlphaType::kPremul_AlphaType);
+  auto accel_canvas = skity::Canvas::MakeSoftwareCanvas(&accel);
+  draw_scene(accel_canvas.get());
+
+  const uint32_t* lp = reinterpret_cast<const uint32_t*>(legacy.GetPixelAddr());
+  const uint32_t* ap = reinterpret_cast<const uint32_t*>(accel.GetPixelAddr());
+  for (size_t i = 0; i < static_cast<size_t>(kDst * 2) * (kDst * 2); i++) {
+    ASSERT_EQ(lp[i], ap[i]) << "pixel " << i << " (x " << (i % (kDst * 2))
+                            << ", y " << (i / (kDst * 2)) << ")" << std::hex
+                            << ": legacy " << lp[i] << " accel " << ap[i];
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Glyph masks
 // ---------------------------------------------------------------------------

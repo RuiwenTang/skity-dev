@@ -150,3 +150,42 @@ TEST(ImageGolden, ShaderTileModesNearest) {
 TEST(ImageGolden, ShaderTileModesLinear) {
   DrawImageTileModes(skity::FilterMode::kLinear, "image_tile_modes_linear.png");
 }
+
+// Minification quality: a dense checkerboard shrunk without mips moires
+// (left panel, base level); the opt-in mipmapped image resolves smaller
+// levels for the nearest pick (middle) and a blended level pair for
+// kLinear (right, non-power-of-two scale so the fraction is live).
+TEST(ImageGolden, MipmapMinifyCheckerboard) {
+  constexpr uint32_t kSize = 128;
+  skity::Bitmap bitmap(kSize, kSize, skity::AlphaType::kPremul_AlphaType,
+                       skity::ColorType::kRGBA);
+  for (uint32_t y = 0; y < kSize; ++y) {
+    for (uint32_t x = 0; x < kSize; ++x) {
+      const bool red = ((x / 2) + (y / 2)) % 2 == 0;
+      bitmap.SetPixel(x, y, red ? skity::Color_RED : skity::Color_BLUE);
+    }
+  }
+  auto image = skity::Image::MakeMipmappedImage(bitmap.GetPixmap());
+
+  auto path =
+      std::string(kGoldenTestDir) + "image_mipmap_minify_checkerboard.png";
+  skity::testing::GoldenTestEnvConfig config;
+  EXPECT_TRUE(skity::testing::CompareGoldenTexture(
+      130, 44, path.c_str(), config, [&](skity::Canvas* canvas) {
+        skity::Paint paint;
+        paint.SetColor(skity::Color_WHITE);
+        canvas->DrawRect(skity::Rect::MakeWH(130, 44), paint);
+        canvas->DrawImage(image, skity::Rect::MakeXYWH(4, 6, 32, 32),
+                          skity::SamplingOptions{skity::FilterMode::kLinear,
+                                                 skity::MipmapMode::kNone},
+                          nullptr);
+        canvas->DrawImage(image, skity::Rect::MakeXYWH(44, 6, 32, 32),
+                          skity::SamplingOptions{skity::FilterMode::kLinear,
+                                                 skity::MipmapMode::kNearest},
+                          nullptr);
+        canvas->DrawImage(image, skity::Rect::MakeXYWH(84, 6, 25, 25),
+                          skity::SamplingOptions{skity::FilterMode::kLinear,
+                                                 skity::MipmapMode::kLinear},
+                          nullptr);
+      }));
+}

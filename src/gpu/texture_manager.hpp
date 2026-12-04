@@ -27,14 +27,18 @@ class GPUDevice;
 
 class TextureKey {
  public:
-  TextureKey(TextureFormat f, size_t w, size_t h, AlphaType at, intptr_t ptr)
-      : format_(f), width_(w), height_(h), alpha_type_(at), pixmap_ptr_(ptr) {
+  TextureKey(TextureFormat f, size_t w, size_t h, AlphaType at, intptr_t ptr,
+             bool mip = false)
+      : format_(f),
+        width_(w),
+        height_(h),
+        alpha_type_(at),
+        pixmap_ptr_(ptr),
+        mipmapped_(mip) {
     hash_ = ComputeHash();
   }
 
   uint32_t hash() const { return hash_; }
-
-  bool operator==(const TextureKey& other) const;
 
   struct Hash {
     std::size_t operator()(const TextureKey& key) const { return key.hash(); }
@@ -44,7 +48,8 @@ class TextureKey {
     bool operator()(const TextureKey& lhs, const TextureKey& rhs) const {
       return lhs.format_ == rhs.format_ && lhs.width_ == rhs.width_ &&
              lhs.height_ == rhs.height_ && lhs.alpha_type_ == rhs.alpha_type_ &&
-             lhs.pixmap_ptr_ == rhs.pixmap_ptr_;
+             lhs.pixmap_ptr_ == rhs.pixmap_ptr_ &&
+             lhs.mipmapped_ == rhs.mipmapped_;
     }
   };
 
@@ -56,6 +61,7 @@ class TextureKey {
     hash = mix(hash, std::hash<size_t>{}(height_));
     hash = mix(hash, std::hash<uint32_t>{}(alpha_type_));
     hash = mix(hash, std::hash<intptr_t>{}(pixmap_ptr_));
+    hash = mix(hash, std::hash<bool>{}(mipmapped_));
 
     hash += (hash << 3);
     hash ^= (hash >> 11);
@@ -75,6 +81,10 @@ class TextureKey {
   size_t height_;
   AlphaType alpha_type_;
   intptr_t pixmap_ptr_;
+  // Same pixmap with and without the mipmap opt-in must not share a cached
+  // Texture: the mip chain generation in UploadTextureImage keys off the
+  // texture's own mipmapped flag.
+  bool mipmapped_;
   uint32_t hash_;
 };
 
@@ -91,11 +101,14 @@ class TextureManager : public TextureImplDelegate,
   // This method is intended for internal use to draw a pixmap image during
   // hardware rendering. Note that it is currently used temporarily within a
   // single frame, so no cache limit is set. In the future, we plan to change it
-  // to support reuse across frames.
+  // to support reuse across frames. A mipmapped request builds its texture
+  // through the descriptor path so UploadTextureImage generates the mip chain;
+  // the flag is part of the cache identity (same pixmap, two variants).
   std::shared_ptr<Texture> FindOrCreateTexture(TextureFormat format,
                                                size_t width, size_t height,
                                                AlphaType alpha_type,
-                                               std::shared_ptr<Pixmap> pixmap);
+                                               std::shared_ptr<Pixmap> pixmap,
+                                               bool mipmapped = false);
 
   // TextureImplDelegate
   bool UploadTextureImage(const TextureImpl& texture,

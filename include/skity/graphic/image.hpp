@@ -51,6 +51,19 @@ class SKITY_API Image {
   static std::shared_ptr<Image> MakeImage(std::shared_ptr<Pixmap> pixmap,
                                           GPUContext* context = nullptr);
 
+  /**
+   * Creates an image whose sampling chain carries mipmap levels (opt-in:
+   * the chain costs about +33% of the base image's memory). With a context
+   * the pixmap uploads into a mip texture whose chain the backend generates
+   * (texture_manager's GenerateMipmaps blit pass); without one the software
+   * renderer builds and caches a CPU mip chain on first use. Mip sampling
+   * still needs the draw's SamplingOptions.mipmap != kNone to leave the
+   * base level; unflagged images stay at the base level whatever the draw
+   * requests, so the memory cost stays explicit.
+   */
+  static std::shared_ptr<Image> MakeMipmappedImage(
+      std::shared_ptr<Pixmap> pixmap, GPUContext* context = nullptr);
+
   static std::shared_ptr<DeferredTextureImage> MakeDeferredTextureImage(
       TextureFormat format, size_t width, size_t height, AlphaType alpha_type);
 
@@ -70,6 +83,15 @@ class SKITY_API Image {
   virtual ~Image() = default;
 
   virtual bool IsTextureBackend() const = 0;
+
+  /**
+   * Whether this image opted into mipmaps at creation (MakeMipmappedImage).
+   * Only pixmap-backed images can carry the flag: the software renderer and
+   * the immediate-upload GPU path read it to decide whether a minified draw
+   * may sample below the base level. Texture-backend images answer through
+   * their texture's own descriptor and stay false here.
+   */
+  virtual bool IsMipmapped() const { return false; }
 
   virtual std::shared_ptr<Texture> GetTextureByContext(GPUContext* context) {
     return nullptr;

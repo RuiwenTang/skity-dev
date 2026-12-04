@@ -1674,6 +1674,60 @@ legacy 构建自身在 10k 小矩形上也从 13935 降到 4262(3.3×,不受 acc
 Arena death test),数量与此前在本机的记录相同。软件 golden 未在
 本机运行(Windows 树不含 golden 目标),以上面的逐位核对代偿。
 
+### mipmap 端到端闭环(2026-12-04,GPU 收尾 + CPU 侧)
+
+剩余候选 #1 落地,按既定职责划分(生成开关=资源属性 opt-in,filter
+请求=绘制 `SamplingOptions.mipmap`,内部 pixmap 上传不接):
+
+- **公开 API**:新增 `Image::MakeMipmappedImage(pixmap, context)`
+  工厂 + `Image::IsMipmapped()` 虚查询(仅 PixmapImage 覆写;纹理后端
+  通过自身 descriptor 表达,保持 false)。GPU 臂走
+  `CreateTextureWithDesc(mipmapped=true)`——`UploadTextureImage` 的
+  level count 分配 + GenerateMipmaps blit pass 零改动即通。
+- **GPU 收尾**:`TextureKey` 加 mipmapped 维度(同 pixmap flag/非 flag
+  两条防撞,顺手删除声明未定义的死 operator==);
+  `FindOrCreateTexture` 增 flag 参数,miss 路径按 flag 走 descriptor
+  构造;`wgx_utils` PixmapImage 分支传 `IsMipmapped()`。采样侧零改动
+  (`mip_level_count==1 → kNone` 守卫天然放行)。Web 端 GenerateMipmaps
+  仍是 no-op stub,mip 天然不生效(登记现状)。
+- **CPU 侧**(`src/render/sw/sw_mipmap_chain.*` 新文件):2×2 box 下
+  采样链(premul 域逐通道 `(sum+2)>>2`,奇数行列 drop,与
+  GL glGenerateMipmap / Metal 同族,Vulkan 逐级 LINEAR blit 差异在
+  ±1~2 交叉容差内;字序无关——逐通道对称);缓存=进程级 mutex +
+  bytes 预算(128MB)LRU,键 `Pixmap::GetID()`(代数 ID,变更即失效),
+  entry 持 base `shared_ptr` 防悬垂,超预算链构建但不缓存;锁外构建
+  + double-check。
+- **LOD**:per-draw 常量(points_to_unit 仿射列向量 →
+  `log2(max(hypot(m00*w, m10*h), hypot(m01*w, m11*h)))`);
+  kNearest=round 选级(**accel 零内核改动**——入口换 level 的
+  texels/dims,uv 与 level 无关已内核级验证);kLinear=floor+fraction
+  两级,标量双采样 + premul 域 `PMColorWeightedSum` lerp(参考链),
+  accel 拒绝(SIMD 三线性 fetch 内核登记为后续);放大(LOD≤0)、
+  unpremul/非 4B 纹理、未 flag 图像一律 base level 逐位不变。
+- **接入**:`BrushDescriptor.mipmapped`(MakeBrushDescriptor 从
+  image 读);`CreateBrushFromDescriptor` 解析一次(`ResolveSWImageMipmap`);
+  `PixmapBrush` ctor 加可选 trilinear 参数;glyph image mask 计划仅
+  接 nearest 选级(trilinear 拒绝→path 管线),plan 持 level pixmap
+  防逐出。
+
+**测试**:`sw_mipmap_test.cc` 8 项(box 精确值含奇数边、缓存复用/
+NotifyPixelsChanged 重建/门控、LOD 选级矩阵族、flag 传播、端到端
+nearest 生效+未 flag/放大逐位不变、trilinear vs 手工双采样参考逐位)
++ `SWAccel.MipmapNearestCanvasAccelMatchesLegacy`(4x/8x 缩小 accel
+开/关逐位);golden `ImageGolden.MipmapMinifyCheckerboard`(128px
+2px 格棋盘 4x 缩小三面板:base 摩尔纹 / nearest / kLinear 非整比例),
+metal 与 `_sw` 双基线已录,进 software allowlist。
+
+**验证**:unit 1390 总数(+9)唯 2 失败=既有 arena death test;
+golden-shape 289 过(+1)0 败 / golden-text 9 过 0 败(零重录);
+software 后端全量 120 过 3 败(stash 对照确认 3 败为 HEAD 既有:
+gradient_fallback_path_rrect / draw_stroke_rect_with_blending /
+tiger,与本改动无关);cpplint + clang-format 通过。
+
+**遗留登记**:kLinear 的 SIMD 三线性 fetch 内核(staged 两级 +
+行 lerp);Web 端 GenerateMipmaps stub;C API 未暴露
+MakeMipmappedImage(需要时补)。
+
 ## 7. 性能预期(机制推算,待 M1 实测校准)
 
 > **校准状态(2026-11)**:以下为开工前的机制推算,现在有实测锚点了。

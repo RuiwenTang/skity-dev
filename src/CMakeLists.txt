@@ -623,6 +623,8 @@ if(${SKITY_SW_RENDERER})
     ${CMAKE_CURRENT_LIST_DIR}/render/sw/sw_edge.hpp
     ${CMAKE_CURRENT_LIST_DIR}/render/sw/sw_glyph_atlas.cc
     ${CMAKE_CURRENT_LIST_DIR}/render/sw/sw_glyph_atlas.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/render/sw/sw_mipmap_chain.cc
+    ${CMAKE_CURRENT_LIST_DIR}/render/sw/sw_mipmap_chain.hpp
     ${CMAKE_CURRENT_LIST_DIR}/render/sw/sw_raster.cc
     ${CMAKE_CURRENT_LIST_DIR}/render/sw/sw_raster.hpp
     ${CMAKE_CURRENT_LIST_DIR}/render/sw/sw_raster_clip.cc

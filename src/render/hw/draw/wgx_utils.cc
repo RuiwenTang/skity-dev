@@ -767,11 +767,16 @@ HWWGSLFragment* GenShadingFragment(HWDrawContext* context, const Paint& paint,
         texture = texture_image->GetGPUTexture();
       } else if (image->GetPixmap()) {
         const auto& pixmap_image = *(image->GetPixmap());
+        // The mipmap opt-in rides on the image: a mipmapped upload builds
+        // the level storage and runs the GenerateMipmaps blit pass inside
+        // TextureManager; the sampler guard below then lets the draw's
+        // SamplingOptions.mipmap pick levels.
         auto texture_handler =
             context->gpuContext->GetTextureManager()->FindOrCreateTexture(
                 Texture::FormatFromColorType(pixmap_image->GetColorType()),
                 pixmap_image->Width(), pixmap_image->Height(),
-                pixmap_image->GetAlphaType(), pixmap_image);
+                pixmap_image->GetAlphaType(), pixmap_image,
+                image->IsMipmapped());
         texture_handler->UploadImage(pixmap_image);
         texture = texture_handler->GetGPUTexture();
       } else {

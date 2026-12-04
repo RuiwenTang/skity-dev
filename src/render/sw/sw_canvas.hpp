@@ -77,6 +77,10 @@ class SWCanvas : public Canvas {
 
     bool is_image = false;
     std::shared_ptr<Pixmap> pixmap;
+    // The image's mipmap opt-in (Image::IsMipmapped): together with
+    // sampling.mipmap it decides whether a minified draw resolves a smaller
+    // mip level (ResolveSWImageMipmap) at brush-creation time.
+    bool mipmapped = false;
     Matrix points_to_unit{};
     SamplingOptions sampling{};
     TileMode x_tile = TileMode::kClamp;

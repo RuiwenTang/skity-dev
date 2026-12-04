@@ -45,14 +45,32 @@ std::shared_ptr<Texture> TextureManager::CreateTexture(TextureFormat format,
 
 std::shared_ptr<Texture> TextureManager::FindOrCreateTexture(
     TextureFormat format, size_t width, size_t height, AlphaType alpha_type,
-    std::shared_ptr<Pixmap> pixmap) {
-  TextureKey key{format, width, height, alpha_type,
-                 reinterpret_cast<intptr_t>(pixmap.get())};
+    std::shared_ptr<Pixmap> pixmap, bool mipmapped) {
+  TextureKey key{format,
+                 width,
+                 height,
+                 alpha_type,
+                 reinterpret_cast<intptr_t>(pixmap.get()),
+                 mipmapped};
   UniqueLock lock(shared_mutex_);
   auto find = texture_cache_.find(key);
   if (find == texture_cache_.end()) {
-    auto texture = std::make_shared<TextureImpl>(shared_from_this(), format,
-                                                 width, height, alpha_type);
+    std::shared_ptr<TextureImpl> texture;
+    if (mipmapped) {
+      // Only the descriptor ctor carries mipmapped_ into the TextureImpl;
+      // UploadTextureImage reads it back to allocate levels and run the
+      // GenerateMipmaps blit pass.
+      TextureDescriptor descriptor;
+      descriptor.format = format;
+      descriptor.width = static_cast<uint32_t>(width);
+      descriptor.height = static_cast<uint32_t>(height);
+      descriptor.alpha_type = alpha_type;
+      descriptor.mipmapped = true;
+      texture = std::make_shared<TextureImpl>(shared_from_this(), &descriptor);
+    } else {
+      texture = std::make_shared<TextureImpl>(shared_from_this(), format, width,
+                                              height, alpha_type);
+    }
     handler_to_texture_.emplace(texture->GetHandler(), nullptr);
     texture_cache_.emplace(key, texture);
     return texture;

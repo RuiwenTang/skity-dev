@@ -880,18 +880,34 @@ PixmapBrush::PixmapBrush(std::vector<Span> const& spans, Bitmap* bitmap,
                          const Matrix& points_to_unit,
                          const SamplingOptions& sampling, TileMode x_tile_mode,
                          TileMode y_tile_mode,
-                         const std::shared_ptr<const ColorSpace>& target_space)
+                         const std::shared_ptr<const ColorSpace>& target_space,
+                         std::shared_ptr<Pixmap> mip_second_level,
+                         float mip_fraction)
     : SWSpanBrush(spans, bitmap, color_filter, blend, global_alpha),
       texture_(new Bitmap(std::move(pixmap))),
       points_to_unit_(points_to_unit),
       x_tile_mode_(x_tile_mode),
       y_tile_mode_(y_tile_mode),
       bitmap_sampler_(*texture_.get(), sampling, x_tile_mode, y_tile_mode,
-                      target_space) {
+                      target_space),
+      texture_mip2_(mip_second_level
+                        ? std::make_unique<Bitmap>(std::move(mip_second_level))
+                        : nullptr),
+      mip_fraction_(mip_fraction),
+      sampler_mip2_(texture_mip2_ ? std::make_unique<BitmapSampler>(
+                                        *texture_mip2_.get(), sampling,
+                                        x_tile_mode, y_tile_mode, target_space)
+                                  : nullptr) {
 #ifdef SKITY_SW_ACCEL
-  accel_ok_ = BuildImageDrawParams(
-      texture_.get(), points_to_unit, sampling, x_tile_mode, y_tile_mode,
-      global_alpha, color_filter, bitmap, target_space, &accel_params_);
+  // The mipmap nearest-level pick is transparent below this point: texture_
+  // already wraps the chosen level, so the params carry its texels and dims
+  // (the uv matrix is level-independent). Trilinear has no fetch kernel
+  // yet - CalculateColor's two-sampler blend is the reference path.
+  accel_ok_ =
+      sampler_mip2_ == nullptr &&
+      BuildImageDrawParams(texture_.get(), points_to_unit, sampling,
+                           x_tile_mode, y_tile_mode, global_alpha, color_filter,
+                           bitmap, target_space, &accel_params_);
 #endif
 }
 
@@ -985,6 +1001,19 @@ Color PixmapBrush::CalculateColor(int32_t x, int32_t y) {
   Color color = bitmap_sampler_.GetColor(uv);
   if (texture_->GetAlphaType() == kUnpremul_AlphaType) {
     color = ColorToPMColor(color);
+  }
+  if (sampler_mip2_) {
+    // Trilinear tail: blend the second level's color in the premul domain
+    // with PMColorWeightedSum's joint rounding - the same convention the
+    // write-side coverage chain applies. (Mip chains only build for
+    // premul-family textures, so both colors are already premul here.)
+    Color second = sampler_mip2_->GetColor(uv);
+    if (texture_mip2_->GetAlphaType() == kUnpremul_AlphaType) {
+      second = ColorToPMColor(second);
+    }
+    auto weight = static_cast<uint32_t>(mip_fraction_ * 255.f + 0.5f);
+    weight = std::min<uint32_t>(weight, 255u);
+    color = PMColorWeightedSum(color, 255u - weight, second, weight);
   }
 
   return color;

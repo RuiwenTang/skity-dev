@@ -158,12 +158,17 @@ class GradientColorBrush : public SWSpanBrush {
 
 class PixmapBrush : public SWSpanBrush {
  public:
+  // mip_second_level / mip_fraction carry a resolved trilinear pair (see
+  // ResolveSWImageMipmap): pixmap already points at the lower level and
+  // the second sampler blends the upper level in CalculateColor.
   PixmapBrush(std::vector<Span> const& spans, Bitmap* bitmap,
               ColorFilter* color_filter, BlendMode mode, float global_alpha,
               std::shared_ptr<Pixmap> pixmap, const Matrix& points_to_unit,
               const SamplingOptions& sampling, TileMode x_tile_mode,
               TileMode y_tile_mode,
-              const std::shared_ptr<const ColorSpace>& target_space = {});
+              const std::shared_ptr<const ColorSpace>& target_space = {},
+              std::shared_ptr<Pixmap> mip_second_level = nullptr,
+              float mip_fraction = 0.f);
 
   ~PixmapBrush() override = default;
 
@@ -181,6 +186,10 @@ class PixmapBrush : public SWSpanBrush {
   TileMode x_tile_mode_ = TileMode::kClamp;
   TileMode y_tile_mode_ = TileMode::kClamp;
   BitmapSampler bitmap_sampler_;
+  // Trilinear mipmap second level (null for base / nearest-level draws).
+  std::unique_ptr<Bitmap> texture_mip2_;
+  float mip_fraction_ = 0.f;
+  std::unique_ptr<BitmapSampler> sampler_mip2_;
 #ifdef SKITY_SW_ACCEL
   // Precomputed accelerator params, filled by the constructor when the draw
   // matches the accelerated configurations (see sw_accel.hpp).

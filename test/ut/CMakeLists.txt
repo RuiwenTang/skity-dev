@@ -109,6 +109,7 @@ add_executable(skity_unit_test
     render/sw_band_parallel_test.cc
     render/sw_dl_batch_test.cc
     render/sw_coverage_test.cc
+    render/sw_mipmap_test.cc
     render/sw_raster_clip_test.cc
     render/hw/hw_buffer_layout_test.cc
     render/hw/coverage_aa_line_encoder_test.cc

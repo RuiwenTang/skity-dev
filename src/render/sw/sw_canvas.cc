@@ -29,6 +29,7 @@
 #include "src/graphic/color_transform.hpp"
 #include "src/render/paint_order.hpp"
 #include "src/render/sw/sw_glyph_atlas.hpp"
+#include "src/render/sw/sw_mipmap_chain.hpp"
 #include "src/render/sw/sw_raster.hpp"
 #include "src/render/sw/sw_span_brush.hpp"
 #include "src/render/sw/sw_stack_blur.hpp"
@@ -1029,7 +1030,19 @@ std::shared_ptr<const GlyphShaderPlan> SWCanvas::MakeGlyphShaderPlan(
     return plan;
   }
   if (descriptor.is_image) {
-    Bitmap texture(descriptor.pixmap);
+    // Glyph image masks only take a nearest level pick: the deferred rows
+    // blend through the fetch kernels, which have no trilinear form yet -
+    // such runs keep the path pipeline (MakeGlyphShaderPlan declines).
+    const SWMipmapSelection mip =
+        ResolveSWImageMipmap(descriptor.pixmap, descriptor.mipmapped,
+                             descriptor.sampling, descriptor.points_to_unit);
+    if (mip.second_level != nullptr) {
+      return nullptr;
+    }
+    // Pin the sampled level (or the base): the params point into it after
+    // the draw call returns and the cache entry may be evicted.
+    std::shared_ptr<Pixmap> sampled = mip.level ? mip.level : descriptor.pixmap;
+    Bitmap texture(sampled);
     if (!BuildImageDrawParams(
             &texture, descriptor.points_to_unit, descriptor.sampling,
             descriptor.x_tile, descriptor.y_tile, descriptor.alpha_f,
@@ -1037,7 +1050,7 @@ std::shared_ptr<const GlyphShaderPlan> SWCanvas::MakeGlyphShaderPlan(
             bitmap_->GetPixmap()->GetColorSpace(), &plan->img)) {
       return nullptr;
     }
-    plan->pixmap = descriptor.pixmap;
+    plan->pixmap = std::move(sampled);
     plan->color_filter = descriptor.color_filter;
     return plan;
   }
@@ -1992,6 +2005,7 @@ SWCanvas::BrushDescriptor SWCanvas::MakeBrushDescriptor(Paint const& paint,
 
     d.is_image = true;
     d.pixmap = *(image->GetPixmap());
+    d.mipmapped = image->IsMipmapped();
     d.sampling = *pixmap_shader->GetSamplingOptions();
     d.x_tile = pixmap_shader->GetXTileMode();
     d.y_tile = pixmap_shader->GetYTileMode();
@@ -2040,11 +2054,17 @@ std::unique_ptr<SWSpanBrush> SWCanvas::CreateBrushFromDescriptor(
         descriptor.device_to_local, descriptor.alpha_f);
   }
   if (descriptor.is_image) {
+    // Mipmap levels resolve here, once per brush: an opt-in mipmapped image
+    // with a minifying transform swaps in a smaller level (or a trilinear
+    // pair) before the sampler and the accelerator params ever see it.
+    const SWMipmapSelection mip =
+        ResolveSWImageMipmap(descriptor.pixmap, descriptor.mipmapped,
+                             descriptor.sampling, descriptor.points_to_unit);
     return std::make_unique<PixmapBrush>(
         spans, bitmap_, color_filter, descriptor.blend, descriptor.alpha_f,
-        descriptor.pixmap, descriptor.points_to_unit, descriptor.sampling,
-        descriptor.x_tile, descriptor.y_tile,
-        bitmap_->GetPixmap()->GetColorSpace());
+        mip.level ? mip.level : descriptor.pixmap, descriptor.points_to_unit,
+        descriptor.sampling, descriptor.x_tile, descriptor.y_tile,
+        bitmap_->GetPixmap()->GetColorSpace(), mip.second_level, mip.fraction);
   }
   return std::make_unique<SolidColorBrush>(spans, bitmap_, color_filter,
                                            descriptor.blend, descriptor.color);
