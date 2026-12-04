@@ -1344,6 +1344,10 @@ rows)/文字 run/cull_rect 重载/门卫(开关/单线程/聚合面积不足);
    串行地板在那里);
 4. M3 推迟项(交叉容差 CI、Linux SwiftShader job)与 C API CPU
    surface 分支维持登记不变。
+5. **(2026-12-03 增补,x86 实测)**`SWContext::ThreadCount()` 的 auto 值
+   逐 draw 解析(每 draw ~270ns)与 DisplayList 批聚合准入补 accel
+   下限——默认配置下小 draw 密集帧的两个主要损耗,见下方
+   「x86/Windows 收益实测与两项配置缺陷」记录。
 
 
 ### Sweep/conical 渐变 LUT 补齐(2026-11-30,M1b 遗留闭环)
@@ -1538,6 +1542,138 @@ accel≡scalar 逐像素 + 半透值断言)。**golden 零重录**:现存的
 **验证**:unit 1361/1361;golden-shape 288 / golden-text 9;TSAN
 accel 套件干净;cpplint + clang-format 通过。
 
+### x86/Windows 收益实测与两项配置缺陷(2026-12-03,HEAD aac57ef)
+
+此前没有记录的五项落地(提交信息里的数字均为 Apple M3 Max):
+`46647a2` 非 SrcOver 的写入侧部分覆盖(Solid/Gradient/Image/Mask)、1:1
+整数平移 image blit、ColorFilter 进 Solid / 渐变 LUT / staged Image;
+`76e9530` StackBlur 的 Highway 内核 + 行列带并行(顺带修标量
+`BlurVertical` 两处潜在 bug);`39e067d` 光栅前端 / 行直连 blit / clip
+SIMD,并给单 draw 并行准入加上 accel 下限;`18f4db9` kBGRA premul
+目标面与纹理;`aac57ef` ColorFilter / Shader 填充的 glyph mask 文字。
+本节是它们在部署级 x86 上的首次实测:**Windows/MSVC Release,Core Ultra
+7 255H(6P+8E+2LPE,16C/16T),dispatch SSE4**(MSVC 禁用 AVX2 目标)。
+
+**测量方法**:
+- 同一 HEAD 重建两个 Release 树(`SKITY_SW_ACCEL` ON / OFF),0 error;
+  另留五项落地前的 accel / legacy 构建(12-02 / 12-01 产物)作
+  「之前」臂,共四臂;
+- 仓库外的 DLL 级 harness(只用公开 API,一份对象链四个
+  `skity.dll`),场景逐一对应 `sw_benchmarks.cc` 的新增 bench
+  (AA 星形 × 非 SrcOver 为 harness 补充场景,in-tree 只有 kernel 级
+  对照);轮转 3 轮,取各进程中位数的中位数,轮间极差多数 <20%,
+  小矩形行 30-35%;
+- Windows 的 `Typeface::GetDefaultTypeface()` 恒为 null:in-tree 文字
+  bench 与 4 个 SWAccel 文字测试在本机全部 skip,harness 的文字场景
+  改为从磁盘加载 Segoe UI;
+- 线程数分两种口径:真实默认(auto)与显式 `SetThreadCount(16)`,
+  原因见下方缺陷 1。像素类、文字类两口径一致,只有小 draw 密集的
+  行不同——下文未注明的串行数字均为显式 16 线程口径。
+
+**新增用例收益**(串行,μs;「accel 自身」= 五项前 → 后;「回退路径」=
+五项前该 draw 在 accel 构建里走标量回退,旧 accel ≈ legacy):
+
+| 用例 | legacy | accel | 倍数 | accel 自身 |
+|---|---|---|---|---|
+| 1:1 image blit 1000×800 | 29255 | 471 | 62× | 3153 → 6.7× |
+| 1:1 BGRA blit(面与纹理均 kBGRA) | 29263 | 440 | 67× | 28791 → 65× |
+| image × kMultiply 512²(linear) | 33101 | 1611 | 20.5× | 回退路径 → 21× |
+| image + BlendColorFilter 512² | 10632 | 592 | 18.0× | 回退路径 → 18× |
+| blur mask filter(kNormal,20,1000×800) | 70018 | 4072 | 17.2× | 17333 → 4.3× |
+| 渐变 + ColorFilter 400×300 | 3452 | 628 | 5.5× | 回退路径 → 5.5× |
+| 示例场景 kBGRA | 4879 | 1356 | 3.6× | 4942 → 3.65× |
+| 10k 小矩形 kBGRA | 4267 | 1140 | 3.7× | 15599 → 13.7× |
+| 圆形 clip 下 AA 星形 512² | 330 | 86 | 3.8× | 111 → 1.29× |
+| AA 星形 × kMultiply / kColorDodge | 1357 / 1599 | 436 / 487 | 3.1× / 3.3× | 721 → 1.65× / 962 → 1.97× |
+| 圆角 clip 文字(28px 两行) | 129 | 69 | 1.9× | 82 → 1.19× |
+| 渐变文字(1 行 / 20 行) | 174 / 3679 | 39 / 783 | 4.4× / 4.7× | 239 / 4811 → 6.1× |
+| 图片 shader 文字(1 行 / 20 行) | 451 / 9178 | 101 / 1962 | 4.5× / 4.7× | 331 / 6628 → 3.3× |
+| ColorFilter 文字(1 行 / 20 行) | 126 / 2588 | 18 / 360 | 6.9× / 7.2× | 169 / 3446 → 9.6× |
+
+**与 M3 Max 对照**:像素类在本机比值大得多——1:1 blit 13.1× → 62×、
+image kMultiply 7.7× → 20.5×、image + BlendColorFilter 5.5× → 18×、
+blur 13.5× → 17.2×、渐变 + ColorFilter 3.4× → 5.5×,与 M1 的结论一致
+(x86 legacy 标量链相对 SSE4 内核比 arm 标量慢得多);文字类反而小
+——渐变 8.7× → 4.4-4.7×、ColorFilter 12.8× → 6.9-7.2×,但两机字体
+不同(Segoe UI vs 系统默认),不可直接比。
+
+**既有用例在五项前后的变化**(串行,μs):
+
+| 用例 | 旧 accel | 新 legacy | 新 accel | 新 accel / 新 legacy | 新 / 旧 accel |
+|---|---|---|---|---|---|
+| 10k 小矩形(100×100 个 6×5 AA 矩形) | 14853 | 4262 | 1232 | 3.5× | 12.1× |
+| DisplayList 回放 10k 小矩形 | 14511 | 4159 | 1239 | 3.4× | 11.7× |
+| DisplayList 混合帧 | 7062 | 8566 | 1331 | 6.4× | 5.3× |
+| 示例整场景(premul) | 1859 | 5316 | 1524 | 3.5× | 1.22× |
+| Band 三角 / 圆 1920² | 948 / 1537 | 10088 / 19368 | 813 / 1335 | 12.4× / 14.5× | 1.17× / 1.15× |
+| PathEffect / DashStroke 分段 | 351 / 286 | 293 / 366 | 242 / 192 | 1.2× / 1.9× | 1.45× / 1.49× |
+
+legacy 构建自身在 10k 小矩形上也从 13935 降到 4262(3.3×,不受 accel
+开关控制的前端改动);逐次绘制开销 accel 123、legacy 426 ns/draw。
+
+**kernel 级**(in-tree `skity_micro_bench`,accel 构建内关内核作对照):
+- `BM_SWSolidBlend_*`(固定 span 表带 cover=128 尾巴,直灌
+  `FillSolidSpans` vs 同 span 标量循环):SrcIn 12.8×、Modulate 12.9×、
+  Overlay 1.65×、ColorDodge 1.73×(SrcOver 9.6× / SrcOverOpaque 9.9×
+  作参照)。四个非 SrcOver 臂自 cbe1b7b 起因「部分覆盖即整 draw
+  回退」恒为 0μs,`46647a2` 去掉该拒绝后才首次有效;
+- `BM_SWStackBlur`(512²,r=20):串行 SIMD 646μs vs 关内核 3244μs
+  = 5.0×,并行 SIMD 192μs = 16.9×(M3 为 3.49× / 8.59×)。
+
+**两项配置缺陷(待修,均体现在默认配置下;上面的表格按显式线程数
+口径测,已不含缺陷 1 的开销)**:
+
+1. **auto 线程数下每个 draw 多花 ~270ns**。`SWContext::ThreadCount()`
+   (`src/render/sw/sw_context.cc:33`)在存储值为 0(默认「auto」)时
+   每次都调 `std::thread::hardware_concurrency()`,而
+   `SWCanvas::BlendSpans()`(`src/render/sw/sw_canvas.cc:639`)每个
+   draw 无条件调它(早于 `worth_parallel` 判断,串行时也调)。本机
+   实测:10k 小矩形 3946 → 1251μs(显式 `SetThreadCount(16)`,
+   3.2×)、DisplayList 回放 10k 小矩形 4008 → 1301μs、混合帧
+   2600 → 1362μs(1.9×);draw 数少的场景不变。它给任何帧加了
+   「~270ns × draw 数」的地板,盖住了 `39e067d` 大部分逐 draw 收益
+   (真实默认下 10k 小矩形对 legacy 只有 1.5×,去掉后 3.5×)。自
+   `a120cc0` 引入 SWContext 起即存在。**基准陷阱**:in-tree bench 里
+   `ParallelToggle` 析构时把解析后的线程数存回,其后的 bench 全部
+   摆脱该开销——`BM_SWDisplayList*` 比等价的全新进程场景快 1.8-3×,
+   只有排在首个 `ParallelToggle` 之前的 `BM_SWDrawManySmallRects`
+   如实反映默认配置。修法:auto 值只解析一次(首次读取写回原子量
+   或函数级 static),或串行时不调 `ThreadCount()`;A/B 须同时报告
+   auto 与显式线程数两种口径。
+2. **DisplayList 批的聚合准入缺 accel 下限**。`39e067d` 给单 draw
+   准入加了 accel 下限(`sw_canvas.cc:651`,shader 65536px、solid
+   393216px),小 draw 不再派发;但 `FlushPendingTasks()`
+   (`sw_canvas.cc:1117-1119`)仍只按 `MinParallelDrawArea`(默认
+   4096)聚合准入。accel 开启时小 draw 密集的 DL 帧在默认配置
+   (并行开,16 线程)下**比串行慢 2.8-4.4×**:回放 10k 小矩形
+   5403μs vs 串行 1239μs,混合帧 3687 vs 1331μs;对 legacy 的默认
+   配置(6057 / 3694μs)只剩 1.12× / 1.00×,而串行对串行是
+   3.4× / 6.4×。并行仍划算的:图片 / 渐变 3.2-7.6×、≥1024² 的大
+   形状 1.2-3.3×、StackBlur 2.6×;示例整场景默认配置比串行慢约
+   13%(1724 vs 1524μs)。M4 结论里「海量微小 draw 的串行地板」在
+   x86 上表现为负收益,批准入应与单 draw 同样带 accel 下限。
+
+**像素核对**(harness 启动时每个场景画一帧取 fnv1a64,四臂对比):
+- image × kMultiply、image + BlendColorFilter、blur mask filter、
+  非 SrcOver AA 星形、clip 下形状 / 文字、BGRA 实心填充与 1:1 /
+  linear blit,新 accel 与 legacy **逐位一致**;BGRA 面与 RGBA 面
+  的输出 R/B 互换后 0 像素差;
+- 渐变 + ColorFilter 每通道差 1(8.3% 像素),与所有渐变共有的 LUT
+  舍入同量级(纯 linear 渐变分段 1.4% 像素差 1);
+- Shader / ColorFilter 文字:accel 走 hinted 的 glyph atlas mask,
+  关内核时走未 hint 轮廓的 path 管线,AA 边缘合法偏移(即
+  `CompareTextArmsClose` 的设计前提)。用 harness 复刻三个 skip 掉
+  的文字测试场景(`SWAccel.{GradientText,ImageText,ColorFilterText}
+  CanvasAccelMatchesLegacy`,Segoe UI)并按同一判据比对 accel 开 / 关
+  的 dump:差异像素(2509 / 1145 / 1479)在 3×3 邻域内全部精确匹配,
+  残差 0——这三个测试若能在本机运行会通过。
+
+**单测**(MSVC Release,`test-runner --run-only`):SWAccel 28 过 /
+4 skip(即上面的文字测试);全量 1274 项 1223 过 / 25 失败 / 26 skip,
+25 个失败均为本机环境项(默认 typeface 为 null / 字体文件缺失、
+Arena death test),数量与此前在本机的记录相同。软件 golden 未在
+本机运行(Windows 树不含 golden 目标),以上面的逐位核对代偿。
+
 ## 7. 性能预期(机制推算,待 M1 实测校准)
 
 > **校准状态(2026-11)**:以下为开工前的机制推算,现在有实测锚点了。
@@ -1554,6 +1690,10 @@ accel 套件干净;cpplint + clang-format 通过。
 > 接通后,同一 premul 场景 **-66%**(1545 vs 4508μs)——"整体 3-10×"在部署
 > 架构上以累计方式接近兑现(1.5-3× 端到端),arm64 的 -12% 是该机器标量
 > 浮点过强所致,不是方案上限。
+> **x86 更新(2026-12-03,HEAD aac57ef)**:同一 premul 场景串行 1524 vs
+> 5316μs(3.5×),默认并行配置 1724μs;逐项收益、与 M3 Max 的比值差异和
+> 两项默认配置缺陷(auto 线程数逐 draw 解析、DL 批准入缺 accel 下限)
+> 见第 6 节「x86/Windows 收益实测与两项配置缺陷」记录。
 - 合成端(逐像素标量→AVX2 批处理):微基准 8-16×;
 - 整体场景 3-10×,叠进程级并发近线性;
 - 对照:静态 SIMD 方案 ≈ blend2d JIT 的 85-95%(arm64 上 JIT 也只有 128-bit NEON,差距仅内联/常量折叠;两段式 span 税只落在 gradient/pattern 上),绝对量级对齐 Skia CPU raster;
