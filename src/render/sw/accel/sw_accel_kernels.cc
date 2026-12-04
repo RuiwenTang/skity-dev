@@ -3058,6 +3058,35 @@ void ClampCoverageRowKernel(const uint16_t* src, uint8_t* dst, size_t count) {
   }
 }
 
+// Drop-shadow tint: one u32 lane per pixel over the blurred kRGBA words.
+// The existing top byte is the coverage; the new word is the constant
+// shadow RGB (rgb_word, alpha byte clear) with the scaled alpha spliced
+// into the top byte, or exactly 0 when the scaled alpha is zero - the
+// scalar chain's ColorSetA / Color_TRANSPARENT pair.
+void TintShadowRowKernel(uint8_t* HWY_RESTRICT dst, size_t count,
+                         uint32_t rgb_word, uint32_t color_a) {
+  const hn::ScalableTag<uint32_t> d32;
+  const size_t vl = hn::Lanes(d32);
+  uint32_t* dst32 = reinterpret_cast<uint32_t*>(dst);
+  const auto base = hn::Set(d32, rgb_word);
+  const auto shadow_a = hn::Set(d32, color_a);
+  const auto zero = hn::Set(d32, uint32_t{0});
+  size_t i = 0;
+  for (; i + vl <= count; i += vl) {
+    const auto coverage = hn::ShiftRight<24>(hn::LoadU(d32, dst32 + i));
+    const auto alpha = RoundMul(coverage, shadow_a);
+    hn::StoreU(hn::IfThenZeroElse(hn::Eq(alpha, zero),
+                                  hn::Or(base, hn::ShiftLeft<24>(alpha))),
+               d32, dst32 + i);
+  }
+  for (; i < count; i++) {
+    const auto coverage = static_cast<uint8_t>(dst32[i] >> 24);
+    const uint32_t alpha = static_cast<uint32_t>(
+        MulDiv255Round(coverage, static_cast<uint8_t>(color_a)));
+    dst32[i] = alpha ? (rgb_word | (alpha << 24)) : 0u;
+  }
+}
+
 }  // namespace HWY_NAMESPACE
 }  // namespace sw_accel
 }  // namespace skity

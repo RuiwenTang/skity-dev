@@ -420,6 +420,24 @@ bool StackBlurVertical(uint8_t* dst, size_t row_bytes, int32_t width,
                        int32_t height, int32_t radius, int32_t x_begin,
                        int32_t x_end);
 
+// Rewrites a blurred 4-byte-per-pixel bitmap in place into the drop-shadow
+// color image (DropShadowImageFilter's tint pass): each pixel's existing
+// alpha byte is the coverage, the new alpha is MulDiv255Round(coverage,
+// shadow_color's alpha), and RGB becomes the shadow color in straight
+// (unpremul) form; a zero new alpha writes exactly 0 - bit-exact with the
+// scalar per-pixel loop (Bitmap::GetPixel's alpha byte + SetPixel's
+// ColorSetA / Color_TRANSPARENT) the caller keeps as its fallback.
+//
+// Words are ColorType::kRGBA order ([R, G, B, A]): the pass relabels its
+// buffer kRGBA like the scalar loop, and StackBlur is byte-channel
+// symmetric, so the blur's input layout never matters. shadow_color is a
+// skity Color word (0xAARRGGBB, straight). Like FillSolidSpans, the caller
+// must gate on SWContext::AccelEnabled() first. Returns false (without
+// touching pixels) on invalid input or when the accelerator is unavailable
+// (Validate fuse), in which case the caller runs its scalar loop.
+bool TintShadowRows(uint8_t* dst_base, size_t row_bytes, int32_t width,
+                    int32_t height, uint32_t shadow_color);
+
 }  // namespace sw_accel
 }  // namespace skity
 

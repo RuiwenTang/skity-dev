@@ -11,6 +11,7 @@
 #include <cmath>
 #include <limits>
 #include <skity/effect/color_filter.hpp>
+#include <skity/effect/image_filter.hpp>
 #include <skity/effect/shader.hpp>
 #include <skity/graphic/bitmap.hpp>
 #include <skity/graphic/color_space.hpp>
@@ -2943,6 +2944,86 @@ TEST(SWAccel, StackBlurMatchesScalarReference) {
         }
       }
     }
+  }
+}
+
+// The drop-shadow tint kernel must match DropShadowImageFilter's scalar
+// per-pixel loop to the bit: coverage is the blurred word's alpha byte, the
+// new alpha is MulDiv255Round(coverage, shadow alpha), RGB is the shadow
+// color (straight), and a zero new alpha writes exactly 0
+// (Color_TRANSPARENT). Words are the relabeled kRGBA memory layout.
+TEST(SWAccel, DropShadowTintMatchesScalarChain) {
+  constexpr int32_t kW = 73;  // spans the vector and the scalar tail
+  constexpr int32_t kH = 9;
+  uint32_t state = 0x160f53b1u;
+  for (uint32_t color :
+       {0xff204060u, 0x8070a0d0u, 0x01ffffffu, 0x00abcdefu, 0xff000000u}) {
+    const auto color_a = static_cast<uint8_t>(color >> 24);
+    std::vector<uint32_t> blurred(kW * kH);
+    for (auto& px : blurred) {
+      px = RandomColor(state);  // premul words stand in for the blur output
+      if ((NextRandom(state) % 16) == 0) {
+        px &= 0x00ffffffu;  // zero-coverage pixels hit the zero write
+      }
+    }
+    std::vector<uint32_t> expect = blurred;
+    for (auto& px : expect) {
+      const auto coverage = static_cast<uint8_t>(px >> 24);
+      const auto alpha =
+          static_cast<uint8_t>(skity::MulDiv255Round(coverage, color_a));
+      px = alpha ? skity::PMColorSwapRB(skity::ColorSetA(color, alpha)) : 0u;
+    }
+    std::vector<uint32_t> actual = blurred;
+    ASSERT_TRUE(skity::sw_accel::TintShadowRows(
+        reinterpret_cast<uint8_t*>(actual.data()), static_cast<size_t>(kW) * 4,
+        kW, kH, color))
+        << "color " << std::hex << color;
+    for (size_t i = 0; i < expect.size(); i++) {
+      ASSERT_EQ(expect[i], actual[i])
+          << "color " << std::hex << color << " pixel " << i << " (x "
+          << (i % kW) << ", y " << (i / kW) << ")";
+    }
+  }
+}
+
+// End-to-end A/B: the whole DropShadowImageFilter chain (StackBlur + tint +
+// the two DrawImage composites) renders identically with the accelerator on
+// and off.
+static void DrawDropShadowScene(skity::Canvas* canvas) {
+  skity::Paint paint;
+  paint.SetAntiAlias(true);
+  skity::Path path;
+  path.AddRect(skity::Rect::MakeXYWH(12.f, 12.f, 60.f, 40.f));
+  path.AddCircle(58.f, 42.f, 22.f);
+  paint.SetImageFilter(skity::ImageFilters::DropShadow(
+      6.f, -5.f, 4.f, 4.f, skity::ColorSetARGB(160, 20, 40, 60), nullptr));
+  canvas->DrawPath(path, paint);
+  // The content pass on top exercises the unfiltered DrawImage composite
+  // over the freshly tinted shadow.
+  paint.SetImageFilter(nullptr);
+  canvas->DrawPath(path, paint);
+}
+
+TEST(SWAccel, DropShadowCanvasAccelMatchesLegacy) {
+  constexpr int32_t kW = 96;
+  constexpr int32_t kH = 72;
+
+  skity::sw_accel::SetEnabled(false);
+  skity::Bitmap legacy(kW, kH, skity::AlphaType::kPremul_AlphaType);
+  auto legacy_canvas = skity::Canvas::MakeSoftwareCanvas(&legacy);
+  DrawDropShadowScene(legacy_canvas.get());
+  skity::sw_accel::SetEnabled(true);
+
+  skity::Bitmap accel(kW, kH, skity::AlphaType::kPremul_AlphaType);
+  auto accel_canvas = skity::Canvas::MakeSoftwareCanvas(&accel);
+  DrawDropShadowScene(accel_canvas.get());
+
+  const uint32_t* lp = reinterpret_cast<const uint32_t*>(legacy.GetPixelAddr());
+  const uint32_t* ap = reinterpret_cast<const uint32_t*>(accel.GetPixelAddr());
+  for (size_t i = 0; i < static_cast<size_t>(kW) * kH; i++) {
+    ASSERT_EQ(lp[i], ap[i])
+        << "pixel " << i << " (x " << (i % kW) << ", y " << (i / kW) << ")"
+        << std::hex << ": legacy " << lp[i] << " accel " << ap[i];
   }
 }
 

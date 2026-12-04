@@ -26,6 +26,12 @@
 #include "src/base/fixed_types.hpp"
 #include "src/graphic/color_priv.hpp"
 #include "src/render/sw/sw_stack_blur.hpp"
+
+#ifdef SKITY_SW_ACCEL
+#include <skity/render/sw_context.hpp>
+
+#include "src/render/sw/accel/sw_accel.hpp"
+#endif
 #endif
 
 namespace skity {
@@ -334,12 +340,32 @@ void DropShadowImageFilter::OnFilter(Canvas* canvas, Bitmap& bitmap,
                                             ColorType::kRGBA, target);
   const Color color =
       Color4fToColor(ColorSpace::Convert(color_space_, color_, target));
-  for (size_t y = 0; y < bitmap.Height(); ++y) {
-    for (size_t x = 0; x < bitmap.Width(); ++x) {
-      auto coverage = ColorGetA(filtered_bitmap.GetPixel(x, y));
-      auto alpha = MulDiv255Round(coverage, ColorGetA(color));
-      filtered_bitmap.SetPixel(
-          x, y, alpha ? ColorSetA(color, alpha) : Color_TRANSPARENT);
+  // The tint pass is one whole-bitmap sweep, so a 4-byte source rides the
+  // SIMD kernel; the per-pixel GetPixel/SetPixel loop below is both the
+  // fallback and the bit-exact reference (only the alpha byte is read, so
+  // the relabeled kRGBA words cover the blurred bytes whatever the blur's
+  // input layout was).
+#if defined(SKITY_CPU) && defined(SKITY_SW_ACCEL)
+  bool tinted = (bitmap.GetColorType() == ColorType::kRGBA ||
+                 bitmap.GetColorType() == ColorType::kBGRA) &&
+                SWContext::Get()->AccelEnabled();
+  if (tinted) {
+    tinted = sw_accel::TintShadowRows(
+        filtered_bitmap.GetPixelAddr(), filtered_bitmap.RowBytes(),
+        static_cast<int32_t>(filtered_bitmap.Width()),
+        static_cast<int32_t>(filtered_bitmap.Height()), color);
+  }
+#else
+  constexpr bool tinted = false;
+#endif
+  if (!tinted) {
+    for (size_t y = 0; y < bitmap.Height(); ++y) {
+      for (size_t x = 0; x < bitmap.Width(); ++x) {
+        auto coverage = ColorGetA(filtered_bitmap.GetPixel(x, y));
+        auto alpha = MulDiv255Round(coverage, ColorGetA(color));
+        filtered_bitmap.SetPixel(
+            x, y, alpha ? ColorSetA(color, alpha) : Color_TRANSPARENT);
+      }
     }
   }
 
