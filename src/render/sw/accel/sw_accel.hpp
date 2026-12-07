@@ -513,6 +513,24 @@ bool MorphVerticalRows(const uint8_t* src, size_t src_row_bytes, uint8_t* dst,
                        int32_t radius, bool dilate, int32_t x_begin,
                        int32_t x_end);
 
+// One 2x2 box-filtered mipmap level over 4-byte-per-pixel buffers (RGBA or
+// BGRA, any alpha type - every byte channel runs the identical integer
+// arithmetic): dst pixel (x, y) is the per-channel rounded average of the
+// source texels (2x, 2y), (2x+1, 2y), (2x, 2y+1), (2x+1, 2y+1) with odd
+// source edges clamping the second tap to the last texel (the scalar
+// BuildNextLevel's min(x0 + 1, src_w - 1) / min(y0 + 1, src_h - 1)).
+// dst_w must be max(1, src_w / 2) and dst_h max(1, src_h / 2) like the
+// caller's chain builder; row strides come in separately because Pixmaps
+// may pad rows. Bit-exact with BuildNextLevel: the math is pure integer
+// ((sum + 2) >> 2 per channel), so layout and alpha type never matter.
+// Like FillSolidSpans, the caller must gate on SWContext::AccelEnabled()
+// first; returns false (without touching pixels) on invalid input or when
+// the accelerator is unavailable (Validate fuse), in which case the caller
+// runs its scalar loop.
+bool MipmapBoxLevel(const uint8_t* src, size_t src_row_bytes, uint32_t src_w,
+                    uint32_t src_h, uint8_t* dst, size_t dst_row_bytes,
+                    uint32_t dst_w, uint32_t dst_h);
+
 }  // namespace sw_accel
 }  // namespace skity
 

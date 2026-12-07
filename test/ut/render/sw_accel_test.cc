@@ -1744,6 +1744,94 @@ TEST(SWAccel, MipmapNearestCanvasAccelMatchesLegacy) {
   }
 }
 
+// The 2x2 box level generator behind the mip chain, through the public
+// entry: byte-exact against the scalar BuildNextLevel math (the mirror in
+// sw_mipmap_chain.cc) across even/odd edges, the degenerate one-texel chain
+// tails, padded row strides, and a three-level chain whose middle level is
+// odd (the entry consumes its own output like BuildChain).
+static void ReferenceMipBoxLevel(const uint8_t* src, size_t src_row,
+                                 uint32_t src_w, uint32_t src_h, uint8_t* dst,
+                                 size_t dst_row, uint32_t dst_w,
+                                 uint32_t dst_h) {
+  for (uint32_t y = 0; y < dst_h; y++) {
+    const uint32_t y0 = y * 2;
+    const uint32_t y1 = std::min(y0 + 1, src_h - 1);
+    const uint8_t* row_a = src + static_cast<size_t>(y0) * src_row;
+    const uint8_t* row_b = src + static_cast<size_t>(y1) * src_row;
+    uint8_t* out = dst + static_cast<size_t>(y) * dst_row;
+    for (uint32_t x = 0; x < dst_w; x++) {
+      const uint32_t x0 = x * 2;
+      const uint32_t x1 = std::min(x0 + 1, src_w - 1);
+      for (uint32_t c = 0; c < 4; c++) {
+        const uint32_t sum = row_a[static_cast<size_t>(x0) * 4 + c] +
+                             row_a[static_cast<size_t>(x1) * 4 + c] +
+                             row_b[static_cast<size_t>(x0) * 4 + c] +
+                             row_b[static_cast<size_t>(x1) * 4 + c];
+        out[x * 4 + c] = static_cast<uint8_t>((sum + 2) >> 2);
+      }
+    }
+  }
+}
+
+TEST(SWAccel, MipBoxLevelMatchesScalar) {
+  ASSERT_TRUE(skity::sw_accel::Validate());
+  struct Shape {
+    uint32_t w, h;
+    size_t pad;
+  };
+  const Shape shapes[] = {{16, 16, 0}, {33, 17, 0}, {5, 3, 0},  {1, 7, 0},
+                          {7, 1, 0},   {64, 32, 7}, {66, 34, 3}};
+  uint32_t state = 0x51ed270bu;
+  for (const auto& s : shapes) {
+    const size_t src_row = static_cast<size_t>(s.w) * 4 + s.pad;
+    const uint32_t dst_w = std::max(1u, s.w / 2);
+    const uint32_t dst_h = std::max(1u, s.h / 2);
+    const size_t dst_row = static_cast<size_t>(dst_w) * 4 + s.pad;
+    std::vector<uint8_t> src(src_row * s.h);
+    for (auto& b : src) {
+      b = static_cast<uint8_t>(NextRandom(state) & 0xff);
+    }
+    // Same fill on both sides so the untouched padded tail compares equal.
+    std::vector<uint8_t> expect(dst_row * dst_h, 0xcc);
+    std::vector<uint8_t> actual(dst_row * dst_h, 0xcc);
+    ReferenceMipBoxLevel(src.data(), src_row, s.w, s.h, expect.data(), dst_row,
+                         dst_w, dst_h);
+    ASSERT_TRUE(skity::sw_accel::MipmapBoxLevel(
+        src.data(), src_row, s.w, s.h, actual.data(), dst_row, dst_w, dst_h))
+        << s.w << "x" << s.h << " pad " << s.pad;
+    ASSERT_EQ(0, memcmp(expect.data(), actual.data(), dst_row * dst_h))
+        << s.w << "x" << s.h << " pad " << s.pad;
+  }
+
+  // Three levels through the entry: 66x34 -> 33x17 (odd!) -> 16x8.
+  uint32_t w = 66;
+  uint32_t h = 34;
+  size_t src_row = static_cast<size_t>(w) * 4;
+  std::vector<uint8_t> src(src_row * h);
+  for (auto& b : src) {
+    b = static_cast<uint8_t>(NextRandom(state) & 0xff);
+  }
+  std::vector<uint8_t> reference_chain = src;
+  for (int level = 0; level < 2; level++) {
+    const uint32_t nw = std::max(1u, w / 2);
+    const uint32_t nh = std::max(1u, h / 2);
+    const size_t nrow = static_cast<size_t>(nw) * 4;
+    std::vector<uint8_t> out(nrow * nh, 0xcc);
+    std::vector<uint8_t> ref(nrow * nh, 0xcc);
+    ReferenceMipBoxLevel(src.data(), src_row, w, h, ref.data(), nrow, nw, nh);
+    ASSERT_TRUE(skity::sw_accel::MipmapBoxLevel(src.data(), src_row, w, h,
+                                                out.data(), nrow, nw, nh))
+        << "chain level " << level;
+    ASSERT_EQ(0, memcmp(out.data(), ref.data(), nrow * nh))
+        << "chain level " << level;
+    src = out;
+    reference_chain = ref;
+    w = nw;
+    h = nh;
+    src_row = nrow;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Glyph masks
 // ---------------------------------------------------------------------------

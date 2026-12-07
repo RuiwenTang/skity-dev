@@ -1728,6 +1728,37 @@ tiger,与本改动无关);cpplint + clang-format 通过。
 行 lerp);Web 端 GenerateMipmaps stub;C API 未暴露
 MakeMipmappedImage(需要时补)。
 
+### mipmap 生成(box 下采样)SIMD 化(2026-12-07)
+
+mipmap 端到端闭环留下的生成侧热点:`BuildNextLevel`(sw_mipmap_chain.cc)
+逐像素标量 2×2 box(premul 域逐通道 `(sum+2)>>2`,奇边 clamp),链在
+首次缩小绘制时整链构建——大图首次绘制毫秒级一次性成本。本次接入
+加速器(新入口 `MipmapBoxLevel`):
+
+- **u16 提升域内核**(`MipBoxLevelKernel`):每字节独占一个 u16 lane
+  (PromoteTo),`ShiftLeftLanes<4>` 把 x0 tap 对齐到 x1 tap(lane
+  4k+c 收 byte 4k+c 加 byte 4k+c-4)——8-lane 组的高半段即该 dst
+  像素四通道的 x 和;行对相加得 4-tap 和(上限 4·255+2 远在 u16
+  内),+2 >>2 后一次 `TableLookupLanes` 压缩幸存组(索引数组必须
+  与 lane 同宽:u16 → int16_t,本仓库 Highway 版本的硬约束),
+  `Combine`+`DemoteTo` 打包回字节。全 target 原生指令,无查表。
+  退化链尾(`src_w==1`,x tap 重复)与向量尾走标量镜像;`src_h==1`
+  由调用方传 `row_b=row_a` 天然正确(倍加=clamp 语义)。
+- **位精确**(纯整数,同 morphology 的序无关论证):`SWMipmap.Box
+  GeneratorValues`/`TrilinearMatchesManualTwoLevelBlend`/golden
+  `MipmapMinifyCheckerboard` 全部逐字节 pin,零重录零改动。
+- **验证器** `ValidateMipBox` 入 fuse:偶/奇边、1宽/1高链尾、带 pad
+  的行距、3 级链(内核吃自己的输出)。坑:pad 字节两侧都不写,
+  expect/actual 必须**同填充**(0xcc)否则 memcmp 误报——morphology
+  验证器无 pad stride 故无此问题。
+- **接线**:`BuildNextLevel` 顶部 `AccelEnabled()` gate,返回 false
+  回落原标量(位精确,A/B 无感)。
+
+**实测**(arm64 NEON,`BM_SWMipmapChainBuild*`,整链构建含缓存簿记):
+512² **71.7μs vs 198μs(2.76×)**,1024² **277μs vs 793μs(2.86×)**;
+首次缩小绘制的卡顿等比缩小。kLinear 的 SIMD 三线性 fetch 内核仍为
+登记后续(采样侧,与生成侧独立)。
+
 ### morphology SIMD 加速闭环(2026-12-04,Erode/Dilate)
 
 DropShadow tint 收尾后 effect 层最后一个全标量热路径(c79084aa

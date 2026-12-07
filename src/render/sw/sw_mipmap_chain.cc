@@ -11,6 +11,12 @@
 #include <mutex>
 #include <unordered_map>
 
+#ifdef SKITY_SW_ACCEL
+#include <skity/render/sw_context.hpp>
+
+#include "src/render/sw/accel/sw_accel.hpp"
+#endif
+
 namespace skity {
 
 namespace {
@@ -47,6 +53,15 @@ void BuildNextLevel(const Pixmap& src, Pixmap* dst) {
   const size_t dst_row = dst->RowBytes();
   const uint8_t* src_bytes = static_cast<const uint8_t*>(src.Addr());
   uint8_t* dst_bytes = static_cast<uint8_t*>(dst->WritableAddr());
+#ifdef SKITY_SW_ACCEL
+  // The kernel is bit-exact with the loop below, so the swap is invisible
+  // to the cache, the A/B tests and the goldens.
+  if (SWContext::Get()->AccelEnabled() &&
+      sw_accel::MipmapBoxLevel(src_bytes, src_row, src_w, src_h, dst_bytes,
+                               dst_row, dst_w, dst_h)) {
+    return;
+  }
+#endif
   for (uint32_t y = 0; y < dst_h; y++) {
     const uint32_t y0 = y * 2;
     const uint32_t y1 = std::min(y0 + 1, src_h - 1);
@@ -86,13 +101,12 @@ size_t ChainExtraBytes(const SWMipmapChain& chain) {
   return bytes;
 }
 
-std::shared_ptr<const SWMipmapChain> BuildChain(
-    std::shared_ptr<Pixmap> base) {
+std::shared_ptr<const SWMipmapChain> BuildChain(std::shared_ptr<Pixmap> base) {
   auto chain = std::make_shared<SWMipmapChain>();
   chain->base = std::move(base);
   chain->levels.push_back(chain->base);
-  const uint32_t max_level = SWMipmapMaxLevel(chain->base->Width(),
-                                              chain->base->Height());
+  const uint32_t max_level =
+      SWMipmapMaxLevel(chain->base->Width(), chain->base->Height());
   for (uint32_t i = 1; i < max_level; i++) {
     const Pixmap& src = *chain->levels[i - 1];
     const uint32_t w = std::max<uint32_t>(1u, src.Width() / 2);
@@ -134,10 +148,10 @@ SWMipmapLod SWMipmapSelectLevels(const Matrix& points_to_unit,
   // draw.
   const float w = static_cast<float>(base_width);
   const float h = static_cast<float>(base_height);
-  const float fx = std::hypot(points_to_unit.GetScaleX() * w,
-                              points_to_unit.GetSkewY() * h);
-  const float fy = std::hypot(points_to_unit.GetSkewX() * w,
-                              points_to_unit.GetScaleY() * h);
+  const float fx =
+      std::hypot(points_to_unit.GetScaleX() * w, points_to_unit.GetSkewY() * h);
+  const float fy =
+      std::hypot(points_to_unit.GetSkewX() * w, points_to_unit.GetScaleY() * h);
   const float scale = std::max(fx, fy);
   float lod = 0.f;
   if (std::isfinite(scale) && scale > 0.f) {
@@ -168,9 +182,10 @@ SWMipmapLod SWMipmapSelectLevels(const Matrix& points_to_unit,
   return lod_out;
 }
 
-SWMipmapSelection ResolveSWImageMipmap(
-    const std::shared_ptr<Pixmap>& pixmap, bool image_mipmapped,
-    const SamplingOptions& sampling, const Matrix& points_to_unit) {
+SWMipmapSelection ResolveSWImageMipmap(const std::shared_ptr<Pixmap>& pixmap,
+                                       bool image_mipmapped,
+                                       const SamplingOptions& sampling,
+                                       const Matrix& points_to_unit) {
   SWMipmapSelection selection;
   if (!image_mipmapped || sampling.mipmap == MipmapMode::kNone) {
     return selection;
@@ -195,8 +210,7 @@ SWMipmapSelection ResolveSWImageMipmap(
 
 class SWMipmapCache::Impl {
  public:
-  std::shared_ptr<const SWMipmapChain> Acquire(
-      std::shared_ptr<Pixmap> pixmap) {
+  std::shared_ptr<const SWMipmapChain> Acquire(std::shared_ptr<Pixmap> pixmap) {
     if (!SWMipmapChainSupported(*pixmap)) {
       return nullptr;
     }

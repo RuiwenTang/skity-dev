@@ -119,6 +119,7 @@ HWY_EXPORT(ClampCoverageRowKernel);
 HWY_EXPORT(TintShadowRowKernel);
 HWY_EXPORT(MorphHorizontalKernel);
 HWY_EXPORT(MorphVerticalKernel);
+HWY_EXPORT(MipBoxLevelKernel);
 HWY_EXPORT(MatrixColorFilterRowKernel);
 HWY_EXPORT(GammaColorFilterRowKernel);
 HWY_EXPORT(ColorTransformProbeKernel);
@@ -864,6 +865,7 @@ bool ValidateCoverageOps();
 bool ValidateShaderMasks();
 bool ValidateShadowTint();
 bool ValidateMorphology();
+bool ValidateMipBox();
 bool ValidateColorFilterProgram();
 bool ValidateColorTransform();
 
@@ -1052,7 +1054,7 @@ void ValidateOnce() {
   if (!ValidateGradients() || !ValidateImages() || !ValidateMasks() ||
       !ValidateGradientModes() || !ValidateStackBlur() ||
       !ValidateCoverageOps() || !ValidateShaderMasks() ||
-      !ValidateShadowTint() || !ValidateMorphology() ||
+      !ValidateShadowTint() || !ValidateMorphology() || !ValidateMipBox() ||
       !ValidateColorFilterProgram() || !ValidateColorTransform()) {
     return;
   }
@@ -1671,6 +1673,103 @@ bool ValidateMorphology() {
           }
         }
       }
+    }
+  }
+  return true;
+}
+
+// Scalar mirror of SWMipmapChain's BuildNextLevel: the 2x2 box taps with
+// the min-clamped odd edges, (sum + 2) >> 2 per byte channel.
+void ReferenceMipBoxLevel(const uint8_t* src, size_t src_row, uint32_t src_w,
+                          uint32_t src_h, uint8_t* dst, size_t dst_row,
+                          uint32_t dst_w, uint32_t dst_h) {
+  for (uint32_t y = 0; y < dst_h; y++) {
+    const uint32_t y0 = y * 2;
+    const uint32_t y1 = std::min(y0 + 1, src_h - 1);
+    const uint8_t* row_a = src + static_cast<size_t>(y0) * src_row;
+    const uint8_t* row_b = src + static_cast<size_t>(y1) * src_row;
+    uint8_t* out = dst + static_cast<size_t>(y) * dst_row;
+    for (uint32_t x = 0; x < dst_w; x++) {
+      const uint32_t x0 = x * 2;
+      const uint32_t x1 = std::min(x0 + 1, src_w - 1);
+      for (uint32_t c = 0; c < 4; c++) {
+        const uint32_t sum = row_a[static_cast<size_t>(x0) * 4 + c] +
+                             row_a[static_cast<size_t>(x1) * 4 + c] +
+                             row_b[static_cast<size_t>(x0) * 4 + c] +
+                             row_b[static_cast<size_t>(x1) * 4 + c];
+        out[x * 4 + c] = static_cast<uint8_t>((sum + 2) >> 2);
+      }
+    }
+  }
+}
+
+bool ValidateMipBox() {
+  // The 2x2 box level kernel against the scalar mirror: sizes across even
+  // and odd edges (the min-clamped taps), the degenerate one-texel-wide and
+  // one-texel-tall chain tails, padded row strides, and a three-level chain
+  // that consumes the kernel's own output like BuildChain. Pure integer
+  // math, bit-exact by construction; any mismatch trips the fuse.
+  struct Shape {
+    uint32_t w, h;
+    size_t pad;
+  };
+  const Shape shapes[] = {{16, 16, 0}, {33, 17, 0}, {5, 3, 0},
+                          {1, 7, 0},   {7, 1, 0},   {64, 32, 7}};
+  uint32_t state = 0x12345678u;  // deterministic LCG
+  auto next_byte = [&state]() {
+    state = state * 1664525u + 1013904223u;
+    return static_cast<uint8_t>((state >> 24) & 0xff);
+  };
+  for (const auto& s : shapes) {
+    const size_t src_row = static_cast<size_t>(s.w) * 4 + s.pad;
+    const uint32_t dst_w = std::max(1u, s.w / 2);
+    const uint32_t dst_h = std::max(1u, s.h / 2);
+    const size_t dst_row = static_cast<size_t>(dst_w) * 4 + s.pad;
+    std::vector<uint8_t> src(src_row * s.h);
+    for (auto& b : src) {
+      b = next_byte();
+    }
+    // Both buffers get the same fill so the padded tail bytes (which
+    // neither the kernel nor the mirror touches) compare equal.
+    std::vector<uint8_t> expect(dst_row * dst_h, 0xcc);
+    std::vector<uint8_t> actual(dst_row * dst_h, 0xcc);
+    ReferenceMipBoxLevel(src.data(), src_row, s.w, s.h, expect.data(), dst_row,
+                         dst_w, dst_h);
+    HWY_DYNAMIC_DISPATCH(MipBoxLevelKernel)
+    (src.data(), src_row, s.w, s.h, actual.data(), dst_row, dst_w, dst_h);
+    if (memcmp(expect.data(), actual.data(), dst_row * dst_h) != 0) {
+      return false;
+    }
+  }
+  // Three levels deep: level i + 1 consumes the kernel's level i output,
+  // both chains starting from the same base.
+  {
+    uint32_t w = 64;
+    uint32_t h = 40;
+    size_t src_row = static_cast<size_t>(w) * 4;
+    std::vector<uint8_t> src(src_row * h);
+    for (auto& b : src) {
+      b = next_byte();
+    }
+    std::vector<uint8_t> reference_chain = src;
+    for (int level = 0; level < 2; level++) {
+      const uint32_t nw = std::max(1u, w / 2);
+      const uint32_t nh = std::max(1u, h / 2);
+      const size_t nrow = static_cast<size_t>(nw) * 4;
+      std::vector<uint8_t> out(nrow * nh);
+      std::vector<uint8_t> ref(nrow * nh);
+      HWY_DYNAMIC_DISPATCH(MipBoxLevelKernel)
+      (src.data(), src_row, w, h, out.data(), nrow, nw, nh);
+      ReferenceMipBoxLevel(reference_chain.data(), src_row, w, h, ref.data(),
+                           nrow, nw, nh);
+      if (memcmp(out.data(), ref.data(), nrow * nh) != 0) {
+        return false;
+      }
+      src = out;
+      reference_chain = ref;
+      w = nw;
+      h = nh;
+      src_row = nrow;
     }
   }
   return true;
@@ -3540,6 +3639,25 @@ bool MorphVerticalRows(const uint8_t* src, size_t src_row_bytes, uint8_t* dst,
   HWY_DYNAMIC_DISPATCH(MorphVerticalKernel)
   (src, src_row_bytes, dst, dst_row_bytes, width, height, radius,
    dilate ? 1 : 0, x0, x1);
+  return true;
+}
+
+bool MipmapBoxLevel(const uint8_t* src, size_t src_row_bytes, uint32_t src_w,
+                    uint32_t src_h, uint8_t* dst, size_t dst_row_bytes,
+                    uint32_t dst_w, uint32_t dst_h) {
+  // Same contract as FillSolidSpans: the caller checked the SWContext accel
+  // gate.
+  if (!Available()) {
+    return false;
+  }
+  if (src == nullptr || dst == nullptr || src_w == 0 || src_h == 0 ||
+      dst_w == 0 || dst_h == 0 ||
+      src_row_bytes < static_cast<size_t>(src_w) * 4 ||
+      dst_row_bytes < static_cast<size_t>(dst_w) * 4) {
+    return false;
+  }
+  HWY_DYNAMIC_DISPATCH(MipBoxLevelKernel)
+  (src, src_row_bytes, src_w, src_h, dst, dst_row_bytes, dst_w, dst_h);
   return true;
 }
 

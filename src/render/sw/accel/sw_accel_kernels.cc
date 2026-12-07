@@ -3563,6 +3563,113 @@ void MorphVerticalKernel(const uint8_t* src, size_t src_row_bytes, uint8_t* dst,
 }
 
 // ---------------------------------------------------------------------------
+// Mipmap chain generation (SWMipmapChain's BuildNextLevel): one 2x2 box
+// level over 4-byte pixels. Each dst pixel averages the texel columns
+// 2j / 2j + 1 of the row pair y0 / y1 with the per-channel rounding
+// (sum + 2) >> 2 - pure integer, bit-exact with the scalar loop for every
+// channel order and alpha type. Promoting each source byte into its own
+// u16 lane lets ShiftLeftLanes<4> align the x0 tap onto the x1 tap (lane
+// 4k + c receives byte 4k + c plus byte 4k + c - 4), so lanes 4..7 of
+// every 8-lane group hold that dst pixel's four channel sums; the partial
+// low lanes are bounded (2 taps <= 2 * 255) and never referenced again.
+// A lane lookup compacts the surviving groups; one full-width source load
+// per row feeds Lanes(d16) / 4 dst pixels per iteration.
+
+// Scalar reference for the per-row tail (and the whole level on degenerate
+// or non-vector shapes): mirrors BuildNextLevel's min-clamped taps exactly.
+static void MipBoxScalarRow(const uint8_t* HWY_RESTRICT row_a,
+                            const uint8_t* HWY_RESTRICT row_b,
+                            uint8_t* HWY_RESTRICT out, uint32_t x_begin,
+                            uint32_t dst_w, uint32_t src_w) {
+  for (uint32_t x = x_begin; x < dst_w; x++) {
+    const uint32_t x0 = x * 2;
+    const uint32_t x1 = x0 + 1 < src_w ? x0 + 1 : src_w - 1;
+    for (uint32_t c = 0; c < 4; c++) {
+      const uint32_t sum = row_a[static_cast<size_t>(x0) * 4 + c] +
+                           row_a[static_cast<size_t>(x1) * 4 + c] +
+                           row_b[static_cast<size_t>(x0) * 4 + c] +
+                           row_b[static_cast<size_t>(x1) * 4 + c];
+      out[x * 4 + c] = static_cast<uint8_t>((sum + 2) >> 2);
+    }
+  }
+}
+
+// v[i] + v[i - 4]: lanes 4..7 of each 8-lane group become the dst pixel's
+// x0 + x1 channel sums. Four u16 taps max out at 4 * 255 + 2, far inside
+// u16.
+template <class V>
+static inline V MipPairSum(V v) {
+  return hn::Add(v, hn::ShiftLeftLanes<4>(v));
+}
+
+void MipBoxLevelKernel(const uint8_t* HWY_RESTRICT src, size_t src_row_bytes,
+                       uint32_t src_w, uint32_t src_h,
+                       uint8_t* HWY_RESTRICT dst, size_t dst_row_bytes,
+                       uint32_t dst_w, uint32_t dst_h) {
+  if constexpr (HWY_MAX_BYTES >= 16) {
+    if (src_w > 1) {
+      const hn::ScalableTag<uint8_t> d8;
+      const hn::ScalableTag<uint16_t> d16;
+      const hn::Half<decltype(d8)> d8h;
+      const hn::Half<decltype(d16)> d16h;
+      const size_t vl16 = hn::Lanes(d16);
+      const size_t pixels = vl16 / 4;  // dst pixels per iteration
+      // Compaction lookup: result lane 4p + c takes the surviving tap sum
+      // from lane 8p + 4 + c. Only the low half is consumed (Combine pairs
+      // two of them); the rest is padded with a valid lane index.
+      // Index lanes must match the lane width (int16_t for u16) on every
+      // target; max index Lanes(d16) / 2 - 1 fits comfortably.
+      int16_t compact[HWY_MAX_BYTES / 2];
+      for (size_t i = 0; i < vl16; i++) {
+        compact[i] =
+            i < vl16 / 2 ? static_cast<int16_t>((i / 4) * 8 + 4 + (i % 4)) : 0;
+      }
+      const auto compact_idx = hn::SetTableIndices(d16, compact);
+      const auto bias = hn::Set(d16, uint16_t{2});
+      for (uint32_t y = 0; y < dst_h; y++) {
+        const uint32_t y0 = y * 2;
+        const uint32_t y1 = y0 + 1 < src_h ? y0 + 1 : src_h - 1;
+        const uint8_t* row_a = src + static_cast<size_t>(y0) * src_row_bytes;
+        const uint8_t* row_b = src + static_cast<size_t>(y1) * src_row_bytes;
+        uint8_t* out = dst + static_cast<size_t>(y) * dst_row_bytes;
+        uint32_t j = 0;
+        for (; j + pixels <= dst_w; j += static_cast<uint32_t>(pixels)) {
+          const size_t off = static_cast<size_t>(j) * 8;
+          const auto va = hn::LoadU(d8, row_a + off);
+          const auto vb = hn::LoadU(d8, row_b + off);
+          const auto va_lo = hn::PromoteTo(d16, hn::LowerHalf(d8h, va));
+          const auto va_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, va));
+          const auto vb_lo = hn::PromoteTo(d16, hn::LowerHalf(d8h, vb));
+          const auto vb_hi = hn::PromoteTo(d16, hn::UpperHalf(d8h, vb));
+          const auto s_lo =
+              hn::Add(hn::Add(MipPairSum(va_lo), MipPairSum(vb_lo)), bias);
+          const auto s_hi =
+              hn::Add(hn::Add(MipPairSum(va_hi), MipPairSum(vb_hi)), bias);
+          const auto c_lo = hn::LowerHalf(
+              d16h, hn::TableLookupLanes(hn::ShiftRight<2>(s_lo), compact_idx));
+          const auto c_hi = hn::LowerHalf(
+              d16h, hn::TableLookupLanes(hn::ShiftRight<2>(s_hi), compact_idx));
+          hn::StoreU(hn::DemoteTo(d8h, hn::Combine(d16, c_hi, c_lo)), d8h,
+                     out + static_cast<size_t>(j) * 4);
+        }
+        MipBoxScalarRow(row_a, row_b, out, j, dst_w, src_w);
+      }
+      return;
+    }
+  }
+  // Degenerate one-texel-wide chains (src_w == 1 duplicates the x taps)
+  // and non-vector targets: the full scalar mirror.
+  for (uint32_t y = 0; y < dst_h; y++) {
+    const uint32_t y0 = y * 2;
+    const uint32_t y1 = y0 + 1 < src_h ? y0 + 1 : src_h - 1;
+    MipBoxScalarRow(src + static_cast<size_t>(y0) * src_row_bytes,
+                    src + static_cast<size_t>(y1) * src_row_bytes,
+                    dst + static_cast<size_t>(y) * dst_row_bytes, 0, dst_w,
+                    src_w);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // ColorFilter row programs (ColorFilters::Matrix / SRGBGamma): one u32 lane
 // per pixel in PMColor convention, bit-exact with the scalar OnFilterColor
 // chain - the int16 coefficient quantization ((int16_t)(f * 255)), the

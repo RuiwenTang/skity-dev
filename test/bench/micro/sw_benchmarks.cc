@@ -15,6 +15,7 @@
 #include "src/graphic/blend_mode_priv.hpp"
 #include "src/graphic/color_priv.hpp"
 #include "src/render/sw/accel/sw_accel.hpp"
+#include "src/render/sw/sw_mipmap_chain.hpp"
 
 // Scopes one A/B arm of the accelerator runtime switch; the global state is
 // restored on exit so other benchmarks are unaffected.
@@ -1383,4 +1384,44 @@ BENCHMARK(BM_SWDrawPathClippedShapes)->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_SWDrawPathClippedShapesLegacy)->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_SWDrawPathClippedText)->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_SWDrawPathClippedTextLegacy)->Unit(benchmark::kMicrosecond);
+#endif
+
+// The one-time cost of building a full mip chain for a fresh image (the
+// first minified draw after MakeMipmappedImage): SWMipmapCache::Acquire
+// walks every level through BuildNextLevel, now kernel-driven. The cache
+// is cleared each iteration so the build is never served from the LRU.
+#ifdef SKITY_SW_ACCEL
+static void RunMipmapChainBuild(benchmark::State& state) {
+  const int32_t size = static_cast<int32_t>(state.range(0));
+  auto pixmap = std::make_shared<skity::Pixmap>(
+      size, size, skity::AlphaType::kPremul_AlphaType, skity::ColorType::kRGBA);
+  uint8_t* p = static_cast<uint8_t*>(pixmap->WritableAddr());
+  uint32_t rng = 0x9e3779b9u;
+  for (size_t i = 0; i < static_cast<size_t>(size) * size * 4; i++) {
+    rng = rng * 1664525u + 1013904223u;
+    p[i] = static_cast<uint8_t>(rng >> 24);
+  }
+  for (auto _ : state) {
+    auto chain = skity::SWMipmapCache::Get()->Acquire(pixmap);
+    benchmark::DoNotOptimize(chain);
+    skity::SWMipmapCache::Get()->Clear();
+  }
+}
+
+static void BM_SWMipmapChainBuild(benchmark::State& state) {
+  RunMipmapChainBuild(state);
+}
+BENCHMARK(BM_SWMipmapChainBuild)
+    ->Unit(benchmark::kMicrosecond)
+    ->Arg(512)
+    ->Arg(1024);
+
+static void BM_SWMipmapChainBuildLegacy(benchmark::State& state) {
+  AccelToggle toggle(false);
+  RunMipmapChainBuild(state);
+}
+BENCHMARK(BM_SWMipmapChainBuildLegacy)
+    ->Unit(benchmark::kMicrosecond)
+    ->Arg(512)
+    ->Arg(1024);
 #endif
