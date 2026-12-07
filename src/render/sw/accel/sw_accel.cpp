@@ -16,10 +16,12 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <skity/graphic/color_space.hpp>
 #include <vector>
 
 #include "src/graphic/blend_mode_priv.hpp"
 #include "src/graphic/color_priv.hpp"
+#include "src/graphic/color_transform.hpp"
 #include "src/render/sw/accel/sw_accel_kernels.cc"
 
 namespace skity {
@@ -119,6 +121,7 @@ HWY_EXPORT(MorphHorizontalKernel);
 HWY_EXPORT(MorphVerticalKernel);
 HWY_EXPORT(MatrixColorFilterRowKernel);
 HWY_EXPORT(GammaColorFilterRowKernel);
+HWY_EXPORT(ColorTransformProbeKernel);
 
 namespace {
 
@@ -514,6 +517,12 @@ float ReferenceImageRemap(float t, int32_t tile_mode) {
   return t;  // kDecal passes through; the decal early-out is a separate check.
 }
 
+// Defined next to ValidateColorTransform; texture-order position floats in,
+// converted texture-order word out (GetColor's conversion block).
+uint32_t ReferenceTransformWord(const ColorTransformParams& t,
+                                const float* pos_in, bool src_premul,
+                                bool tex_bgra);
+
 uint32_t ReferenceImageColor(const ImageParams& p, int32_t x, int32_t y) {
   const float fx = x + 0.5f;
   const float fy = y + 0.5f;
@@ -540,6 +549,7 @@ uint32_t ReferenceImageColor(const ImageParams& p, int32_t x, int32_t y) {
   };
 
   float ch[4] = {0.f, 0.f, 0.f, 0.f};
+  float posf[4] = {0.f, 0.f, 0.f, 0.f};
   if (!p.bilinear) {
     // Nearest: truncating uint32 convert (the value is non-negative after
     // the remap), clamped to the last texel.
@@ -556,6 +566,7 @@ uint32_t ReferenceImageColor(const ImageParams& p, int32_t x, int32_t y) {
       // texel bytes directly (no float round-trip), and the trailing
       // unpremul fold below consumes byte values.
       ch[c] = static_cast<float>((word >> (c * 8)) & 0xff);
+      posf[c] = ch[c] / 255.f;
     }
   } else {
     const float tx = uu * p.tex_width;
@@ -608,10 +619,32 @@ uint32_t ReferenceImageColor(const ImageParams& p, int32_t x, int32_t y) {
       const float t2 = w01 * v01;
       const float t3 = w11 * v11;
       const float mixed = t0 + t1 + t2 + t3;
+      if (!p.transform.IsNoop()) {
+        // Park the sampled float: the conversion block quantizes once,
+        // after the transform.
+        posf[c] = mixed;
+        continue;
+      }
       // Color4fToColor: clamp(v * 255, 0, 255), truncating cast.
       ch[c] = static_cast<float>(
           static_cast<uint32_t>(std::min(255.f, std::max(0.f, mixed * 255.f))));
     }
+  }
+  if (!p.transform.IsNoop()) {
+    // GetColor's conversion block (scalar powf, like the legacy sampler);
+    // for unpremul textures the trailing fold below still premultiplies
+    // the converted straight bytes.
+    const uint32_t word = ReferenceTransformWord(p.transform, posf,
+                                                 p.src_premul, p.tex_bgra != 0);
+    if (!p.src_premul) {
+      uint32_t lo[4] = {word & 0xff, (word >> 8) & 0xff, (word >> 16) & 0xff,
+                        (word >> 24) & 0xff};
+      for (int c = 0; c < 3; c++) {
+        lo[c] = MulDiv255Round(lo[c], lo[3]);
+      }
+      return lo[0] | (lo[1] << 8) | (lo[2] << 16) | (lo[3] << 24);
+    }
+    return word;
   }
   uint32_t out[4];
   for (int c = 0; c < 4; c++) {
@@ -832,6 +865,7 @@ bool ValidateShaderMasks();
 bool ValidateShadowTint();
 bool ValidateMorphology();
 bool ValidateColorFilterProgram();
+bool ValidateColorTransform();
 
 void ValidateOnce() {
   // Same deterministic pattern shape as the unit tests: rows longer than a
@@ -1019,7 +1053,7 @@ void ValidateOnce() {
       !ValidateGradientModes() || !ValidateStackBlur() ||
       !ValidateCoverageOps() || !ValidateShaderMasks() ||
       !ValidateShadowTint() || !ValidateMorphology() ||
-      !ValidateColorFilterProgram()) {
+      !ValidateColorFilterProgram() || !ValidateColorTransform()) {
     return;
   }
   g_available = true;
@@ -1743,6 +1777,152 @@ bool ValidateColorFilterProgram() {
   return true;
 }
 
+// Scalar mirror of BitmapSampler::GetColor's conversion block (the probe
+// kernel's tail and the legacy sampler, expression for expression) for
+// ValidateColorTransform; returns texture-order color words.
+uint32_t ReferenceTransformWord(const ColorTransformParams& t,
+                                const float* pos_in, bool src_premul,
+                                bool tex_bgra) {
+  const auto curve = [](const float tf[7], float x) {
+    if (x < tf[4]) {
+      if (tf[3] == 0.f && tf[6] == 0.f) {
+        return -std::pow(-x, tf[0]);
+      }
+      return tf[3] * x + tf[6];
+    }
+    const float base = std::fmax(tf[1] * x + tf[2], 0.f);
+    return std::pow(base, tf[0]) + tf[5];
+  };
+  float r = tex_bgra ? pos_in[2] : pos_in[0];
+  float g = pos_in[1];
+  float b = tex_bgra ? pos_in[0] : pos_in[2];
+  const float a = pos_in[3];
+  const bool pos = !src_premul || a > 0.f;
+  if (src_premul && pos) {
+    r /= a;
+    g /= a;
+    b /= a;
+  }
+  if (t.decode) {
+    r = curve(t.decode_fn, r);
+    g = curve(t.decode_fn, g);
+    b = curve(t.decode_fn, b);
+  }
+  if (t.gamut) {
+    const float* m = t.gamut_matrix;
+    const float o0 = r;
+    const float o1 = g;
+    const float o2 = b;
+    r = m[0] * o0 + m[1] * o1 + m[2] * o2;
+    g = m[3] * o0 + m[4] * o1 + m[5] * o2;
+    b = m[6] * o0 + m[7] * o1 + m[8] * o2;
+  }
+  if (t.encode) {
+    r = curve(t.encode_fn, r);
+    g = curve(t.encode_fn, g);
+    b = curve(t.encode_fn, b);
+  }
+  if (src_premul) {
+    if (pos) {
+      r = std::min(1.f, std::max(0.f, r)) * a;
+      g = std::min(1.f, std::max(0.f, g)) * a;
+      b = std::min(1.f, std::max(0.f, b)) * a;
+    } else {
+      r = g = b = 0.f;
+    }
+  }
+  const auto quant = [](float v) {
+    const float s = std::min(255.f, std::max(0.f, v * 255.f));
+    return static_cast<uint32_t>(s);
+  };
+  return quant(tex_bgra ? b : r) | (quant(g) << 8) |
+         (quant(tex_bgra ? r : b) << 16) | (quant(a) << 24);
+}
+
+bool ValidateColorTransform() {
+  // The ColorTransformBlock probe against the scalar ColorSpaceEvalTransferFn
+  // / GetColor conversion chain over the folded stage shapes: sRGB -> P3
+  // (decode + gamut + encode), sRGB -> linear (decode only), linear -> sRGB
+  // (encode only) and sRGB -> AdobeRGB (parametric gamma 2.2), premul and
+  // unpremul textures, both texture word orders, alpha edges and
+  // out-of-gamut inputs. The curves' vector hn::Pow differs from libm powf
+  // in the last bits, so the contract is a +/- 1 per-channel tolerance (the
+  // approved takeover decision); alpha bytes must match exactly.
+  constexpr size_t kN = 73;  // spans the vector and the scalar tail
+  uint32_t state = 0x4c1f7a33u;
+  float in[kN * 4];
+  for (size_t i = 0; i < kN; i++) {
+    uint32_t a = (state = state * 1664525u + 1013904223u) % 256u;
+    uint32_t r =
+        a == 0 ? 0 : (state = state * 1664525u + 1013904223u) % (a + 1);
+    uint32_t g =
+        a == 0 ? 0 : (state = state * 1664525u + 1013904223u) % (a + 1);
+    uint32_t b =
+        a == 0 ? 0 : (state = state * 1664525u + 1013904223u) % (a + 1);
+    if (i % 9 == 0) {
+      a = 255;
+      r = (state = state * 1664525u + 1013904223u) % 256u;
+      g = (state = state * 1664525u + 1013904223u) % 256u;
+      b = (state = state * 1664525u + 1013904223u) % 256u;
+    }
+    if (i % 11 == 0) {
+      a = 0;
+      r = g = b = 0;
+    }
+    // Texture-order byte positions (BGRA = [B, G, R, A]).
+    in[i * 4 + 3] = static_cast<float>(a) / 255.f;
+    in[i * 4 + 2] = static_cast<float>(r) / 255.f;
+    in[i * 4 + 1] = static_cast<float>(g) / 255.f;
+    in[i * 4 + 0] = static_cast<float>(b) / 255.f;
+  }
+
+  const std::shared_ptr<const ColorSpace> srgb = ColorSpace::SRGB();
+  const std::shared_ptr<const ColorSpace> p3 = ColorSpace::DisplayP3();
+  const std::shared_ptr<const ColorSpace> linear = ColorSpace::SRGBLinear();
+  const std::shared_ptr<const ColorSpace> adobe = ColorSpace::AdobeRGB();
+  const std::pair<std::shared_ptr<const ColorSpace>,
+                  std::shared_ptr<const ColorSpace>>
+      pairs[] = {{srgb, p3}, {srgb, linear}, {linear, srgb}, {srgb, adobe}};
+  for (const auto& pair : pairs) {
+    const ColorTransformSteps steps =
+        ColorTransformSteps::Resolve(pair.first, pair.second);
+    ColorTransformParams t = {};
+    t.decode = steps.decode;
+    if (steps.decode) {
+      memcpy(t.decode_fn, steps.decode_fn, sizeof(float) * 7);
+    }
+    t.gamut = steps.gamut;
+    if (steps.gamut) {
+      memcpy(t.gamut_matrix, steps.gamut_matrix, sizeof(float) * 9);
+    }
+    t.encode = steps.encode;
+    if (steps.encode) {
+      memcpy(t.encode_fn, steps.encode_fn, sizeof(float) * 7);
+    }
+    for (int32_t src_premul = 0; src_premul <= 1; src_premul++) {
+      for (int32_t tex_bgra = 0; tex_bgra <= 1; tex_bgra++) {
+        uint32_t out[kN];
+        HWY_DYNAMIC_DISPATCH(ColorTransformProbeKernel)
+        (in, out, kN, &t, src_premul, tex_bgra);
+        for (size_t i = 0; i < kN; i++) {
+          const uint32_t expect = ReferenceTransformWord(
+              t, in + i * 4, src_premul != 0, tex_bgra != 0);
+          for (int c = 0; c < 4; c++) {
+            const int shift = c * 8;
+            const int got = static_cast<int>((out[i] >> shift) & 0xff);
+            const int want = static_cast<int>((expect >> shift) & 0xff);
+            const int slack = c == 3 ? 0 : 1;
+            if (std::abs(got - want) > slack) {
+              return false;
+            }
+          }
+        }
+      }
+    }
+  }
+  return true;
+}
+
 constexpr int32_t kStagedChunk = 512;
 constexpr int32_t kMaxExactBlitCoord = 16384;
 
@@ -1750,6 +1930,11 @@ bool IsPowerOfTwo(int32_t v) { return v > 0 && (v & (v - 1)) == 0; }
 
 bool CanBlit1To1(const ImageParams& p, int32_t& out_dx, int32_t& out_dy) {
   if (p.m01 != 0.f || p.m10 != 0.f) {
+    return false;
+  }
+  // The copy path bypasses the sampling math entirely; a color-space
+  // transform needs the float pipeline.
+  if (!p.transform.IsNoop()) {
     return false;
   }
   if (p.tex_width > kMaxExactBlitCoord || p.tex_height > kMaxExactBlitCoord) {

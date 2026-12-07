@@ -598,6 +598,50 @@ static void BM_SWImageColorFilterLegacy(benchmark::State& state) {
   RunImageColorFilterScene(state);
 }
 BENCHMARK(BM_SWImageColorFilterLegacy)->Unit(benchmark::kMicrosecond);
+
+// Texture -> target color-space conversion on the accelerated image path
+// (P3-tagged premul image onto the default sRGB surface: decode + gamut +
+// encode inside the fetch kernels); the Legacy twin runs the scalar sampler
+// per pixel.
+static void RunImageColorSpaceScene(benchmark::State& state) {
+  constexpr int32_t kSize = 256;
+  skity::Bitmap content(kSize, kSize, skity::AlphaType::kPremul_AlphaType);
+  auto content_canvas = skity::Canvas::MakeSoftwareCanvas(&content);
+  skity::Paint bg;
+  bg.SetColor(skity::Color_WHITE);
+  content_canvas->DrawPaint(bg);
+  skity::example::basic::draw_canvas(content_canvas.get());
+
+  auto pixmap = std::make_shared<skity::Pixmap>(
+      kSize, kSize, skity::AlphaType::kPremul_AlphaType,
+      skity::ColorType::kRGBA);
+  memcpy(pixmap->WritableAddr(), content.GetPixelAddr(),
+         static_cast<size_t>(kSize) * kSize * 4);
+  pixmap->SetColorInfo(skity::AlphaType::kPremul_AlphaType,
+                       skity::ColorType::kRGBA, skity::ColorSpace::DisplayP3());
+  auto image = skity::Image::MakeImage(pixmap);
+
+  skity::Bitmap bitmap(kSize, kSize, skity::AlphaType::kPremul_AlphaType);
+  auto canvas = skity::Canvas::MakeSoftwareCanvas(&bitmap);
+  skity::Paint paint;
+  for (auto _ : state) {
+    canvas->DrawImage(image, skity::Rect::MakeXYWH(0, 0, kSize, kSize),
+                      skity::SamplingOptions{skity::FilterMode::kLinear,
+                                             skity::MipmapMode::kNone},
+                      &paint);
+  }
+}
+
+static void BM_SWImageColorSpaceTransform(benchmark::State& state) {
+  RunImageColorSpaceScene(state);
+}
+BENCHMARK(BM_SWImageColorSpaceTransform)->Unit(benchmark::kMicrosecond);
+
+static void BM_SWImageColorSpaceTransformLegacy(benchmark::State& state) {
+  AccelToggle toggle(false);
+  RunImageColorSpaceScene(state);
+}
+BENCHMARK(BM_SWImageColorSpaceTransformLegacy)->Unit(benchmark::kMicrosecond);
 #endif
 
 // Down-scaled linear sampling: the fetch costs per pixel, not per source

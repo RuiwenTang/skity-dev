@@ -3334,6 +3334,71 @@ TEST(SWAccel, ColorFilterMatrixGammaRowsMatchScalar) {
   }
 }
 
+// End-to-end A/B for the color-space transform takeover: a P3-tagged
+// premul image onto the sRGB surface (decode + gamut + encode), nearest and
+// bilinear. The vector hn::Pow differs from the scalar sampler's libm powf
+// in the last bits, so RGB carries a +/- 1 tolerance; alpha bytes pass
+// through exactly.
+TEST(SWAccel, ColorTransformImageAccelCloseToLegacy) {
+  ASSERT_TRUE(skity::sw_accel::Validate());
+  constexpr int32_t kSize = 96;
+  skity::Pixmap pixmap(kSize, kSize, skity::AlphaType::kPremul_AlphaType,
+                       skity::ColorType::kRGBA);
+  ASSERT_TRUE(pixmap.SetColorInfo(skity::AlphaType::kPremul_AlphaType,
+                                  skity::ColorType::kRGBA,
+                                  skity::ColorSpace::DisplayP3()));
+  uint32_t state = 0x36f2c1d5u;
+  for (int32_t y = 0; y < kSize; y++) {
+    for (int32_t x = 0; x < kSize; x++) {
+      const uint32_t a = 128 + (NextRandom(state) % 128);
+      const uint32_t r = NextRandom(state) % (a + 1);
+      const uint32_t g = NextRandom(state) % (a + 1);
+      const uint32_t b = NextRandom(state) % (a + 1);
+      pixmap.WritableAddr8(x, y)[0] = static_cast<uint8_t>(r);
+      pixmap.WritableAddr8(x, y)[1] = static_cast<uint8_t>(g);
+      pixmap.WritableAddr8(x, y)[2] = static_cast<uint8_t>(b);
+      pixmap.WritableAddr8(x, y)[3] = static_cast<uint8_t>(a);
+    }
+  }
+  auto image = skity::Image::MakeImage(
+      std::shared_ptr<skity::Pixmap>(&pixmap, [](skity::Pixmap*) {}));
+
+  auto draw = [&](skity::Canvas* canvas) {
+    skity::Paint paint;
+    canvas->DrawImageRect(image, skity::Rect::MakeWH(kSize, kSize),
+                          skity::Rect::MakeXYWH(0, 0, kSize, kSize),
+                          skity::SamplingOptions{}, &paint);
+    canvas->DrawImageRect(image, skity::Rect::MakeWH(kSize, kSize),
+                          skity::Rect::MakeXYWH(0, 0, kSize / 2, kSize / 2),
+                          skity::SamplingOptions{skity::FilterMode::kLinear,
+                                                 skity::MipmapMode::kNone},
+                          &paint);
+  };
+
+  skity::sw_accel::SetEnabled(false);
+  skity::Bitmap legacy(kSize, kSize, skity::AlphaType::kPremul_AlphaType);
+  auto legacy_canvas = skity::Canvas::MakeSoftwareCanvas(&legacy);
+  draw(legacy_canvas.get());
+  skity::sw_accel::SetEnabled(true);
+
+  skity::Bitmap accel(kSize, kSize, skity::AlphaType::kPremul_AlphaType);
+  auto accel_canvas = skity::Canvas::MakeSoftwareCanvas(&accel);
+  draw(accel_canvas.get());
+
+  const uint32_t* lp = reinterpret_cast<const uint32_t*>(legacy.GetPixelAddr());
+  const uint32_t* ap = reinterpret_cast<const uint32_t*>(accel.GetPixelAddr());
+  for (size_t i = 0; i < static_cast<size_t>(kSize) * kSize; i++) {
+    for (int c = 0; c < 4; c++) {
+      const int shift = c * 8;
+      const int lv = static_cast<int>((lp[i] >> shift) & 0xff);
+      const int av = static_cast<int>((ap[i] >> shift) & 0xff);
+      ASSERT_LE(std::abs(lv - av), c == 3 ? 0 : 1)
+          << "pixel " << i << " (x " << (i % kSize) << ", y " << (i / kSize)
+          << ") channel " << c << ": legacy " << lv << " accel " << av;
+    }
+  }
+}
+
 TEST(SWAccel, CoverageOpsAndSolidBlitterMatchScalar) {
   ASSERT_TRUE(skity::sw_accel::Validate());
   uint32_t state = 0x71e29b41u;

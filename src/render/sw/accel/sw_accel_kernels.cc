@@ -1880,6 +1880,126 @@ static inline F RemapTileLanes(F t, int32_t tile_mode) {
   return t;  // kDecal
 }
 
+// One transfer-curve stage on every lane, ColorSpaceEvalTransferFn's shape
+// (x < tf[4] ? linear-or-mirror segment : pow(max(tf[1]*x + tf[2], 0),
+// tf[0]) + tf[5]; tf[3] == 0 && tf[6] == 0 selects the -pow(-x, g) mirror).
+// The pow runs through hn::Pow, whose last bits differ from the scalar
+// chain's libm powf - the fuse checks the composed block with a +/- 1 byte
+// tolerance, matching the approved color-space takeover contract.
+template <class F>
+static inline hn::VFromD<F> ColorTransformCurve(F f, hn::VFromD<F> x,
+                                                const float tf[7]) {
+  const auto zero = hn::Zero(f);
+  const auto g = hn::Set(f, tf[0]);
+  const auto base =
+      hn::Max(hn::Add(hn::Mul(x, hn::Set(f, tf[1])), hn::Set(f, tf[2])), zero);
+  const auto high = hn::Add(hn::Pow(f, base, g), hn::Set(f, tf[5]));
+  hn::VFromD<F> low;
+  if (tf[3] == 0.f && tf[6] == 0.f) {
+    low = hn::Neg(hn::Pow(f, hn::Neg(x), g));
+  } else {
+    low = hn::Add(hn::Mul(x, hn::Set(f, tf[3])), hn::Set(f, tf[6]));
+  }
+  return hn::IfThenElse(hn::Lt(x, hn::Set(f, tf[4])), low, high);
+}
+
+// BitmapSampler::GetColor's conversion + quantization block over one
+// channel-planar pixel group: the logical R, G, B, A sampled floats in,
+// texture-order color words out. Premul textures divide by alpha (guarded
+// w > 0), run decode curve -> gamut matrix -> encode curve, clamp the
+// unpremul RGB to [0, 1] and re-multiply by the ORIGINAL alpha; unpremul
+// textures transform straight through (the quantization clamp is the only
+// one). Gamut rows keep the scalar association (separate Mul/Add, no
+// contraction); the quantization is Color4fToColor's truncating cast.
+template <class F, class DI, class DU>
+static inline hn::VFromD<DU> ColorTransformBlock(
+    F f, DI di, DU du, hn::VFromD<F> r, hn::VFromD<F> g, hn::VFromD<F> b,
+    hn::VFromD<F> a, const ColorTransformParams& t, bool src_premul,
+    bool tex_bgra) {
+  const auto zero = hn::Zero(f);
+  const auto one = hn::Set(f, 1.f);
+  if (src_premul) {
+    const auto pos = hn::Gt(a, zero);
+    const auto sa = hn::IfThenElse(pos, a, one);
+    r = hn::IfThenElse(pos, hn::Div(r, sa), zero);
+    g = hn::IfThenElse(pos, hn::Div(g, sa), zero);
+    b = hn::IfThenElse(pos, hn::Div(b, sa), zero);
+    if (t.decode) {
+      r = ColorTransformCurve(f, r, t.decode_fn);
+      g = ColorTransformCurve(f, g, t.decode_fn);
+      b = ColorTransformCurve(f, b, t.decode_fn);
+    }
+    if (t.gamut) {
+      const float* m = t.gamut_matrix;
+      const auto in0 = r;
+      const auto in1 = g;
+      const auto in2 = b;
+      r = hn::Add(hn::Add(hn::Mul(in0, hn::Set(f, m[0])),
+                          hn::Mul(in1, hn::Set(f, m[1]))),
+                  hn::Mul(in2, hn::Set(f, m[2])));
+      g = hn::Add(hn::Add(hn::Mul(in0, hn::Set(f, m[3])),
+                          hn::Mul(in1, hn::Set(f, m[4]))),
+                  hn::Mul(in2, hn::Set(f, m[5])));
+      b = hn::Add(hn::Add(hn::Mul(in0, hn::Set(f, m[6])),
+                          hn::Mul(in1, hn::Set(f, m[7]))),
+                  hn::Mul(in2, hn::Set(f, m[8])));
+    }
+    if (t.encode) {
+      r = ColorTransformCurve(f, r, t.encode_fn);
+      g = ColorTransformCurve(f, g, t.encode_fn);
+      b = ColorTransformCurve(f, b, t.encode_fn);
+    }
+    const auto hi = hn::Set(f, 1.f);
+    r = hn::Mul(hn::Min(hn::Max(r, zero), hi), a);
+    g = hn::Mul(hn::Min(hn::Max(g, zero), hi), a);
+    b = hn::Mul(hn::Min(hn::Max(b, zero), hi), a);
+  } else {
+    if (t.decode) {
+      r = ColorTransformCurve(f, r, t.decode_fn);
+      g = ColorTransformCurve(f, g, t.decode_fn);
+      b = ColorTransformCurve(f, b, t.decode_fn);
+    }
+    if (t.gamut) {
+      const float* m = t.gamut_matrix;
+      const auto in0 = r;
+      const auto in1 = g;
+      const auto in2 = b;
+      r = hn::Add(hn::Add(hn::Mul(in0, hn::Set(f, m[0])),
+                          hn::Mul(in1, hn::Set(f, m[1]))),
+                  hn::Mul(in2, hn::Set(f, m[2])));
+      g = hn::Add(hn::Add(hn::Mul(in0, hn::Set(f, m[3])),
+                          hn::Mul(in1, hn::Set(f, m[4]))),
+                  hn::Mul(in2, hn::Set(f, m[5])));
+      b = hn::Add(hn::Add(hn::Mul(in0, hn::Set(f, m[6])),
+                          hn::Mul(in1, hn::Set(f, m[7]))),
+                  hn::Mul(in2, hn::Set(f, m[8])));
+    }
+    if (t.encode) {
+      r = ColorTransformCurve(f, r, t.encode_fn);
+      g = ColorTransformCurve(f, g, t.encode_fn);
+      b = ColorTransformCurve(f, b, t.encode_fn);
+    }
+  }
+  // Color4fToColor: clamp(v * 255, 0, 255), truncating convert; pack in
+  // texture byte order (BGRA textures hold R at byte 2).
+  const auto k255 = hn::Set(f, 255.f);
+  const auto qr =
+      hn::ConvertTo(di, hn::Min(hn::Max(hn::Mul(r, k255), zero), k255));
+  const auto qg =
+      hn::ConvertTo(di, hn::Min(hn::Max(hn::Mul(g, k255), zero), k255));
+  const auto qb =
+      hn::ConvertTo(di, hn::Min(hn::Max(hn::Mul(b, k255), zero), k255));
+  const auto qa =
+      hn::ConvertTo(di, hn::Min(hn::Max(hn::Mul(a, k255), zero), k255));
+  const int rs = tex_bgra ? 16 : 0;
+  const int bs = tex_bgra ? 0 : 16;
+  const auto wr = hn::ShiftLeftSame(qr, rs);
+  const auto wg = hn::ShiftLeftSame(qg, 8);
+  const auto wb = hn::ShiftLeftSame(qb, bs);
+  const auto wa = hn::ShiftLeftSame(qa, 24);
+  return hn::BitCast(du, hn::Or(hn::Or(wr, wg), hn::Or(wb, wa)));
+}
+
 // Fetches the image color per pixel and writes/blends it, bit-exact with the
 // legacy PixmapBrush chain (BitmapSampler::GetColor through BlendPixelH):
 // the uv transform and tile remap run on f32 lanes, the texel gather goes
@@ -1942,6 +2062,12 @@ static void ImageRunKernelT(uint8_t* HWY_RESTRICT dst, const ImageParams* ip,
              hn::Set(d16, uint16_t{3}));
 
   const uint8_t* texels = p.texels;
+  // Texture -> target color-space transform: when active the fetch writes
+  // channel-planar sampled floats and ColorTransformBlock quantizes them
+  // (single quantization, scalar mix untouched); the noop path keeps the
+  // legacy byte pipelines bit-identical.
+  const bool has_transform = !p.transform.IsNoop();
+  alignas(HWY_MAX_BYTES) float chan[4][HWY_MAX_BYTES / 4];
 
   size_t px = 0;
   for (; px < count; px += group) {
@@ -1992,8 +2118,30 @@ static void ImageRunKernelT(uint8_t* HWY_RESTRICT dst, const ImageParams* ip,
                                hn::Mul(hn::BitCast(u32, ix), k4));
       alignas(HWY_MAX_BYTES) uint32_t offs[HWY_MAX_BYTES / 4];
       hn::Store(off, u32, offs);
-      for (size_t j = 0; j < group; j++) {
-        words[j] = LoadTexelWord(texels + offs[j]);
+      if (!has_transform) {
+        for (size_t j = 0; j < group; j++) {
+          words[j] = LoadTexelWord(texels + offs[j]);
+        }
+      } else {
+        // Color4fFromColor on the texel bytes (byte position c of the
+        // texture word, logical channel after the order fix below), then
+        // the vector conversion block.
+        for (size_t j = 0; j < group; j++) {
+          const uint32_t w = LoadTexelWord(texels + offs[j]);
+          for (int c = 0; c < 4; c++) {
+            chan[c][j] = static_cast<float>((w >> (c * 8)) & 0xff) / 255.f;
+          }
+        }
+        // Byte position 0 is R on kRGBA textures and B on kBGRA; feed the
+        // block the logical channels.
+        const auto pos0 = hn::LoadU(f32, chan[0]);
+        const auto pos2 = hn::LoadU(f32, chan[2]);
+        hn::StoreU(ColorTransformBlock(
+                       f32, i32, u32, p.tex_bgra != 0 ? pos2 : pos0,
+                       hn::LoadU(f32, chan[1]), p.tex_bgra != 0 ? pos0 : pos2,
+                       hn::LoadU(f32, chan[3]), p.transform, p.src_premul != 0,
+                       p.tex_bgra != 0),
+                   u32, words);
       }
     } else {
       // Bilinear, mirroring SampleUnitLinear exactly: taps at
@@ -2060,8 +2208,11 @@ static void ImageRunKernelT(uint8_t* HWY_RESTRICT dst, const ImageParams* ip,
       for (size_t j = 0; j < group; j++) {
         // Color4fFromColor on the memory bytes (words are 0xAABBGGRR, bytes
         // R, G, B, A), the SampleUnitLinear float combination in its exact
-        // expression order, then the Color4fToColor quantization
-        // (clamp(v * 255, 0, 255), truncating cast).
+        // expression order, then either the Color4fToColor quantization
+        // (clamp(v * 255, 0, 255), truncating cast) or, when a color-space
+        // transform is active, the sampled floats parked channel-planar for
+        // the vector conversion block (single quantization, after the
+        // transform).
         const float fa = aa[j];
         const float fb = bb[j];
         const float w00 = (1.f - fa) * (1.f - fb);
@@ -2088,13 +2239,32 @@ static void ImageRunKernelT(uint8_t* HWY_RESTRICT dst, const ImageParams* ip,
           const float t2 = w01 * v01;
           const float t3 = w11 * v11;
           const float mixed = t0 + t1 + t2 + t3;
-          const float scaled = std::min(255.f, std::max(0.f, mixed * 255.f));
-          ch[c] = static_cast<float>(static_cast<uint32_t>(scaled));
+          if (!has_transform) {
+            const float scaled = std::min(255.f, std::max(0.f, mixed * 255.f));
+            ch[c] = static_cast<float>(static_cast<uint32_t>(scaled));
+          } else {
+            ch[c] = mixed;
+            chan[c][j] = mixed;
+          }
         }
-        words[j] = static_cast<uint32_t>(ch[0]) |
-                   (static_cast<uint32_t>(ch[1]) << 8) |
-                   (static_cast<uint32_t>(ch[2]) << 16) |
-                   (static_cast<uint32_t>(ch[3]) << 24);
+        if (!has_transform) {
+          words[j] = static_cast<uint32_t>(ch[0]) |
+                     (static_cast<uint32_t>(ch[1]) << 8) |
+                     (static_cast<uint32_t>(ch[2]) << 16) |
+                     (static_cast<uint32_t>(ch[3]) << 24);
+        }
+      }
+      if (has_transform) {
+        // Position 0 is R on kRGBA textures and B on kBGRA; feed the block
+        // the logical channels.
+        const auto pos0 = hn::LoadU(f32, chan[0]);
+        const auto pos2 = hn::LoadU(f32, chan[2]);
+        hn::StoreU(ColorTransformBlock(
+                       f32, i32, u32, p.tex_bgra != 0 ? pos2 : pos0,
+                       hn::LoadU(f32, chan[1]), p.tex_bgra != 0 ? pos0 : pos2,
+                       hn::LoadU(f32, chan[3]), p.transform, p.src_premul != 0,
+                       p.tex_bgra != 0),
+                   u32, words);
       }
     }
     // ---- folds + blend ---------------------------------------------------
@@ -3642,6 +3812,98 @@ void GammaColorFilterRowKernel(uint32_t* HWY_RESTRICT words, size_t count,
                    ? ((out_pm & 0xFF00FF00u) | ((out_pm & 0xFFu) << 16) |
                       ((out_pm >> 16) & 0xFFu))
                    : out_pm;
+  }
+}
+
+// ValidateColorTransform's probe: ColorTransformBlock over channel-planar
+// floats (in[4 * i + c] = byte position c of pixel i in texture order),
+// producing texture-order color words.
+void ColorTransformProbeKernel(const float* HWY_RESTRICT in,
+                               uint32_t* HWY_RESTRICT out, size_t count,
+                               const ColorTransformParams* HWY_RESTRICT t,
+                               int32_t src_premul, int32_t tex_bgra) {
+  const hn::ScalableTag<float> f;
+  const hn::Rebind<int32_t, decltype(f)> di;
+  const hn::RebindToUnsigned<decltype(di)> du;
+  const size_t vl = hn::Lanes(f);
+  alignas(HWY_MAX_BYTES) float pos[4][HWY_MAX_BYTES / 4];
+  size_t i = 0;
+  for (; i + vl <= count; i += vl) {
+    for (size_t k = 0; k < vl; k++) {
+      for (int c = 0; c < 4; c++) {
+        pos[c][k] = in[(i + k) * 4 + c];
+      }
+    }
+    const auto p0 = hn::LoadU(f, pos[0]);
+    const auto p2 = hn::LoadU(f, pos[2]);
+    hn::StoreU(ColorTransformBlock(
+                   f, di, du, tex_bgra != 0 ? p2 : p0, hn::LoadU(f, pos[1]),
+                   tex_bgra != 0 ? p0 : p2, hn::LoadU(f, pos[3]), *t,
+                   src_premul != 0, tex_bgra != 0),
+               du, out + i);
+  }
+  // Scalar tail: ColorSpaceEvalTransferFn and the GetColor conversion
+  // block, expression for expression (powf - the tolerance vs the vector
+  // hn::Pow carries, which is exactly what the fuse checks).
+  const auto curve = [](const float tf[7], float x) {
+    if (x < tf[4]) {
+      if (tf[3] == 0.f && tf[6] == 0.f) {
+        return -std::pow(-x, tf[0]);
+      }
+      return tf[3] * x + tf[6];
+    }
+    const float base = std::fmax(tf[1] * x + tf[2], 0.f);
+    return std::pow(base, tf[0]) + tf[5];
+  };
+  for (; i < count; i++) {
+    const float pos0 = in[i * 4 + 0];
+    const float pos1 = in[i * 4 + 1];
+    const float pos2 = in[i * 4 + 2];
+    const float pos3 = in[i * 4 + 3];
+    float r = tex_bgra != 0 ? pos2 : pos0;
+    float g = pos1;
+    float b = tex_bgra != 0 ? pos0 : pos2;
+    const float a = pos3;
+    const bool pos = !src_premul || a > 0.f;
+    if (src_premul != 0 && pos) {
+      r /= a;
+      g /= a;
+      b /= a;
+    }
+    if (t->decode) {
+      r = curve(t->decode_fn, r);
+      g = curve(t->decode_fn, g);
+      b = curve(t->decode_fn, b);
+    }
+    if (t->gamut) {
+      const float* m = t->gamut_matrix;
+      const float o0 = r;
+      const float o1 = g;
+      const float o2 = b;
+      r = m[0] * o0 + m[1] * o1 + m[2] * o2;
+      g = m[3] * o0 + m[4] * o1 + m[5] * o2;
+      b = m[6] * o0 + m[7] * o1 + m[8] * o2;
+    }
+    if (t->encode) {
+      r = curve(t->encode_fn, r);
+      g = curve(t->encode_fn, g);
+      b = curve(t->encode_fn, b);
+    }
+    if (src_premul != 0) {
+      if (pos) {
+        r = std::min(1.f, std::max(0.f, r)) * a;
+        g = std::min(1.f, std::max(0.f, g)) * a;
+        b = std::min(1.f, std::max(0.f, b)) * a;
+      } else {
+        r = g = b = 0.f;
+      }
+    }
+    const auto quant = [](float v) {
+      const float s = std::min(255.f, std::max(0.f, v * 255.f));
+      return static_cast<uint32_t>(s);
+    };
+    out[i] = quant(tex_bgra != 0 ? b : r) | (quant(g) << 8) |
+             (quant(tex_bgra != 0 ? r : b) << 16) | (quant(a) << 24);
   }
 }
 

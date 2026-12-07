@@ -33,9 +33,12 @@ class BitmapSampler {
   Color GetColor(Vec2 uv) const;
 
   // Whether the folded color transform is a no-op (the source space equals
-  // the target space), i.e. GetColor returns stored bytes unchanged. The
-  // accelerated image path only takes over when this holds.
+  // the target space), i.e. GetColor returns stored bytes unchanged.
   bool ColorTransformIsNoop() const { return steps_.IsNoop(); }
+
+  // The folded sampled-bitmap space -> target space transform; the
+  // accelerated image path carries it into its kernels.
+  const ColorTransformSteps& GetColorTransformSteps() const { return steps_; }
 
  private:
   Vec4 SampleUnitNearest(Vec2 uv) const;

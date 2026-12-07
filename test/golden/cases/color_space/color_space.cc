@@ -404,9 +404,13 @@ TEST(ColorSpaceGolden, PremulOutOfGamutClampsLikeCPU) {
   ASSERT_NE(pixels, nullptr);
   skity::Bitmap bitmap(pixels);
   auto result = bitmap.GetPixel(32, 32);
-  EXPECT_EQ(ColorGetR(result), ColorGetR(expected));
-  EXPECT_EQ(ColorGetG(result), ColorGetG(expected));
-  EXPECT_EQ(ColorGetB(result), ColorGetB(expected));
+  // RGB carries a +/-1 slack: the accelerated image path evaluates the
+  // transfer curves with the vector pow, whose last bits differ from the
+  // libm powf behind this CPU-computed expectation (approved color-space
+  // takeover tolerance). Alpha stays exact.
+  EXPECT_NEAR(ColorGetR(result), ColorGetR(expected), 1);
+  EXPECT_NEAR(ColorGetG(result), ColorGetG(expected), 1);
+  EXPECT_NEAR(ColorGetB(result), ColorGetB(expected), 1);
   EXPECT_EQ(ColorGetA(result), ColorGetA(expected));
 }
 

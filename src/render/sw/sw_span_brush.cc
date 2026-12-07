@@ -983,11 +983,13 @@ bool BuildImageDrawParams(Bitmap* texture, Matrix const& points_to_unit,
                           ColorFilter* color_filter, Bitmap* bitmap,
                           std::shared_ptr<const ColorSpace> const& target_space,
                           sw_accel::ImageParams* params) {
-  // Accelerated configurations: kRGBA/kBGRA textures without a color
-  // transform, nearest/linear filtering, every blend mode, optional color
-  // filter, a finite transform and a texture whose byte offsets fit the
-  // kernel's u32 math. Cubic sampling, exotic texture formats and degenerate
-  // textures keep the scalar sampler path.
+  // Accelerated configurations: kRGBA/kBGRA textures with optional
+  // color-space conversion (the kernels run the folded stages on the
+  // sampled floats before the quantization), nearest/linear filtering,
+  // every blend mode, optional color filter, a finite transform and a
+  // texture whose byte offsets fit the kernel's u32 math. Cubic sampling,
+  // exotic texture formats and degenerate textures keep the scalar sampler
+  // path.
   const BitmapSampler sampler(*texture, sampling, x_tile, y_tile, target_space);
   const bool offsets_fit =
       texture->RowBytes() >= static_cast<size_t>(texture->Width()) * 4 &&
@@ -1011,13 +1013,25 @@ bool BuildImageDrawParams(Bitmap* texture, Matrix const& points_to_unit,
                    texture->GetColorType() == ColorType::kBGRA) &&
                   (bitmap->GetColorType() == ColorType::kRGBA ||
                    bitmap->GetColorType() == ColorType::kBGRA) &&
-                  bitmap->GetAlphaType() == AlphaType::kPremul_AlphaType &&
-                  sampler.ColorTransformIsNoop();
+                  bitmap->GetAlphaType() == AlphaType::kPremul_AlphaType;
   if (!ok) {
     return false;
   }
   sw_accel::ImageParams& p = *params;
   p = {};
+  const ColorTransformSteps& steps = sampler.GetColorTransformSteps();
+  p.transform.decode = steps.decode;
+  if (steps.decode) {
+    memcpy(p.transform.decode_fn, steps.decode_fn, sizeof(float) * 7);
+  }
+  p.transform.gamut = steps.gamut;
+  if (steps.gamut) {
+    memcpy(p.transform.gamut_matrix, steps.gamut_matrix, sizeof(float) * 9);
+  }
+  p.transform.encode = steps.encode;
+  if (steps.encode) {
+    memcpy(p.transform.encode_fn, steps.encode_fn, sizeof(float) * 7);
+  }
   p.texels = texture->GetPixelAddr();
   p.tex_row_bytes = texture->RowBytes();
   p.tex_width = static_cast<int32_t>(texture->Width());

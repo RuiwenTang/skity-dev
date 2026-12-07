@@ -1823,6 +1823,47 @@ kCallback 路径原为加速 fetch/blend 中间夹的逐像素标量
 向量交错隐藏 NEON 延迟链);gamma 的 LUT gather 在 128-bit 上与
 标量近持平,仅宽 target 受益。
 
+### 色彩空间转换 SIMD 化闭环(2026-12-07,图像 fetch 链)
+
+原 `BuildImageDrawParams` 的 `ok` 门对任何非 noop 的纹理→目标
+色彩空间转换直接放弃加速,整条图像绘制回退标量
+(bitmap_sampler.cc 逐像素 float 转换)。本次把
+`ColorTransformSteps`(decode 曲线→3×3 gamut→encode 曲线)
+折叠成 POD `ColorTransformParams` 随 ImageParams 进内核:
+
+- **单次量化语义是设计锚点**:标量链在 float 域完成采样+转换后
+  才量化一次;若对已量化的 staged 字节二次转换/量化会引入复合
+  舍入误差。故 fetch 内核改为——bilinear 的 4-tap float 混合保持
+  标量(位精确既有实现),混合结果写入**通道平面 float 暂存**
+  `chan[4][N]`,再由 `ColorTransformBlock` 向量批处理
+  (premul 纹理 w>0 掩码分派除 alpha、decode/gamut/encode、
+  clamp [0,1]、×w 重 premul、截断量化、按字序打包)。
+  noop 转换走原内联量化路径,**逐位不变**(ValidateImages 原样
+  重验)。nearest 分支同构(字节→float 平面→block)。
+- **±1 容差决策**:唯一障碍是曲线段的 powf;向量用 hwy contrib
+  `hn::Pow`(与 libm 末位不同),翻转概率 ~10⁻⁵/通道/像素,上限
+  ±1 字节。验证器 `ValidateColorTransform`(srgb→p3/
+  srgb→linear/linear→srgb/srgb→adobe × premul/unpremul ×
+  bgra/rgba,LCG 随机输入)契约:RGB ±1、alpha 逐位。
+  `PremulOutOfGamutClampsLikeCPU`(color_space.cc 唯一逐字节
+  探针)EXPECT_EQ→±1;golden 框架默认容差(≤2/通道)覆盖其余。
+- **CanBlit1To1 对非 noop 转换拒绝**(1:1 拷贝链无转换挂点)。
+- 标量参考孪生 `ReferenceImageColor`(glyph mask 回退与
+  ValidateImages 的 oracle)同步补上转换分支:noop 时字节语义
+  原样,非 noop 时归一化 float 走与 legacy 采样器同式的
+  std::pow 镜像,unpremul 纹理转换后仍走既有 premul fold。
+
+**实测**(arm64 NEON,256×256 目标 200×200 P3 图→sRGB 目标,
+linear 采样,`BM_SWImageColorSpaceTransform*`):加速后
+**425μs** vs legacy 标量 **530μs(1.25×)**。Apple 芯片标量
+powf 极快,收益受限;x86 的 libm powf 走完整 errno 路径,
+`hn::Pow` 优势大得多(预期 AVX2 上显著拉开)。
+
+**验证**:39/39 SWAccel;全量 unit 1389 通过(仅既有 4 条
+Arena death-test 基线);golden-shape/golden-text 零重录全过
+(p3_linear_decode_sw/p3_target_decode_sw 两 _sw 基线在默认
+容差内,即新内核输出与原标量录制逐差 ≤2/通道)。
+
 ## 7. 性能预期(机制推算,待 M1 实测校准)
 
 > **校准状态(2026-11)**:以下为开工前的机制推算,现在有实测锚点了。

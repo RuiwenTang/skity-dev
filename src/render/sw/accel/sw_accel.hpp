@@ -329,6 +329,26 @@ bool ApplyMatrixColorFilterRow(uint32_t* pixels_mem, size_t count,
 bool ApplyGammaColorFilterRow(uint32_t* pixels_mem, size_t count,
                               const uint8_t* lut, bool dst_bgra);
 
+// Precomputed, POD description of a texture -> target color-space transform
+// (the folded ColorTransformSteps stages), carried in ImageParams. The
+// kernels apply it to the sampled unpremultiplied floats BEFORE the single
+// byte quantization, mirroring BitmapSampler::GetColor's conversion block
+// (premul textures divide by alpha with a w > 0 guard, then decode curve,
+// gamut matrix, encode curve, clamp unpremul RGB to [0, 1] and re-multiply
+// by the original alpha; unpremul textures transform without the divide).
+// The transfer curves run through the vector hn::Pow, whose last bits
+// differ from the scalar sampler's libm powf: outputs carry a +/- 1 byte
+// tolerance against the scalar chain (the fuse checks exactly that).
+struct ColorTransformParams {
+  bool decode = false;
+  float decode_fn[7] = {};
+  bool gamut = false;
+  float gamut_matrix[9] = {};
+  bool encode = false;
+  float encode_fn[7] = {};
+  bool IsNoop() const { return !decode && !gamut && !encode; }
+};
+
 // Precomputed, POD description of one image draw, built by the software
 // brush from the shader's pixmap, transform and sampling options. The
 // kernel reproduces the legacy PixmapBrush chain bit-exactly (the sampled
@@ -364,6 +384,10 @@ struct ImageParams {
   // Optional color filter applied after the paint-alpha fold and before
   // blending into the destination.
   ColorFilterParams color_filter = {};
+  // Optional texture -> target color-space transform, applied to the
+  // sampled floats before the quantization (noop keeps the fetch kernels'
+  // legacy byte paths untouched).
+  ColorTransformParams transform = {};
   // Word orders: tex_bgra describes the texture memory (0 = kRGBA bytes
   // [R, G, B, A] / 0xAABBGGRR, 1 = kBGRA bytes [B, G, R, A] /
   // 0xAARRGGBB), dst_bgra the destination surface. Mismatched orders swap
