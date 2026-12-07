@@ -394,6 +394,18 @@ struct ImageParams {
   // R/B during the fetch (the 1:1 memcpy fast path requires a match).
   int32_t tex_bgra = 0;
   int32_t dst_bgra = 0;
+  // Trilinear mipmap pair: a non-null texels_mip2 makes the fetch sample
+  // BOTH levels at the same uv (same tile modes and word order - a mip
+  // chain shares them) and blend per byte channel with
+  // PMColorWeightedSum's joint rounding, weight mip_weight on the second
+  // level. Like the scalar CalculateColor tail, each level is quantized
+  // first and the integers blend second. Mip chains only build for
+  // premul-family textures, so both levels ride src_premul as-is.
+  const uint8_t* texels_mip2 = nullptr;
+  uint32_t tex_mip2_row_bytes = 0;
+  int32_t tex_mip2_width = 0;
+  int32_t tex_mip2_height = 0;
+  uint8_t mip_weight = 0;
 };
 
 // Returns true when FillImageSpans supports the blend mode (every mode:

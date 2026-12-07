@@ -1408,6 +1408,46 @@ static void RunMipmapChainBuild(benchmark::State& state) {
   }
 }
 
+// Trilinear mip draw: the fetch samples both levels per pixel and blends
+// the quantized pair inside the kernel (kLinear filter + kLinear mip).
+static void RunImageTrilinearScene(benchmark::State& state) {
+  constexpr int32_t kSrc = 512;
+  constexpr int32_t kDst = 70;
+  skity::Bitmap content(kSrc, kSrc, skity::AlphaType::kPremul_AlphaType);
+  auto content_canvas = skity::Canvas::MakeSoftwareCanvas(&content);
+  skity::Paint bg;
+  bg.SetColor(skity::Color_WHITE);
+  content_canvas->DrawPaint(bg);
+  skity::example::basic::draw_canvas(content_canvas.get());
+
+  auto pixmap = std::make_shared<skity::Pixmap>(
+      kSrc, kSrc, skity::AlphaType::kPremul_AlphaType, skity::ColorType::kRGBA);
+  memcpy(pixmap->WritableAddr(), content.GetPixelAddr(),
+         static_cast<size_t>(kSrc) * kSrc * 4);
+  const auto image = skity::Image::MakeMipmappedImage(pixmap);
+
+  skity::Bitmap bitmap(kDst, kDst, skity::AlphaType::kPremul_AlphaType);
+  auto canvas = skity::Canvas::MakeSoftwareCanvas(&bitmap);
+  skity::Paint paint;
+  for (auto _ : state) {
+    canvas->DrawImage(image, skity::Rect::MakeWH(kDst, kDst),
+                      skity::SamplingOptions{skity::FilterMode::kLinear,
+                                             skity::MipmapMode::kLinear},
+                      &paint);
+  }
+}
+
+static void BM_SWImageTrilinearDraw(benchmark::State& state) {
+  RunImageTrilinearScene(state);
+}
+BENCHMARK(BM_SWImageTrilinearDraw)->Unit(benchmark::kMicrosecond);
+
+static void BM_SWImageTrilinearDrawLegacy(benchmark::State& state) {
+  AccelToggle toggle(false);
+  RunImageTrilinearScene(state);
+}
+BENCHMARK(BM_SWImageTrilinearDrawLegacy)->Unit(benchmark::kMicrosecond);
+
 static void BM_SWMipmapChainBuild(benchmark::State& state) {
   RunMipmapChainBuild(state);
 }

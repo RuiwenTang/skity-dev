@@ -105,6 +105,26 @@ static inline V32 WeightedSum32(V32 s32, V32 w_src, V32 d32v, V32 w_dst) {
   return JointDiv255(p);
 }
 
+// Trilinear level blend: PMColorWeightedSum(word_a, 255 - w, word_b, w)
+// per byte channel on texture-order words - layout-agnostic (every channel
+// runs identical arithmetic) and in the joint-round form (two separate
+// RoundMul terms floor independently and can land 1 below the scalar sum).
+template <class V32>
+static inline V32 MipBlendWords(V32 wa32, V32 wb32, uint32_t mip_weight) {
+  const hn::DFromV<V32> d32;
+  const auto weight = hn::Set(d32, mip_weight);
+  const auto inv_weight = hn::Set(d32, uint32_t{255} - mip_weight);
+  const auto mask_ff = hn::Set(d32, uint32_t{0xff});
+  auto blended = hn::Zero(d32);
+  for (int c = 0; c < 4; c++) {
+    const auto a_c = hn::And(hn::ShiftRightSame(wa32, c * 8), mask_ff);
+    const auto b_c = hn::And(hn::ShiftRightSame(wb32, c * 8), mask_ff);
+    const auto m_c = WeightedSum32(a_c, inv_weight, b_c, weight);
+    blended = hn::Or(blended, hn::ShiftLeftSame(m_c, c * 8));
+  }
+  return blended;
+}
+
 // ApplyCoverage's joint round as u16 lanes: PMColorWeightedSum(a, w, b,
 // 255 - w). The two products are complementary, so the joint sum decomposes
 // exactly into b +/- MulDiv255Round(|a - b|, w) - the difference product
@@ -2048,26 +2068,22 @@ static void ImageRunKernelT(uint8_t* HWY_RESTRICT dst, const ImageParams* ip,
   const bool y_repeat =
       p.y_tile_mode == static_cast<int32_t>(TileMode::kRepeat);
 
-  const auto tex_w = hn::Set(f32, static_cast<float>(p.tex_width));
-  const auto tex_h = hn::Set(f32, static_cast<float>(p.tex_height));
-  const auto w_last = hn::Set(i32, p.tex_width - 1);
-  const auto h_last = hn::Set(i32, p.tex_height - 1);
   const auto i_zero = hn::Zero(i32);
   const auto k4 = hn::Set(u32, 4u);
-  const auto row_bytes = hn::Set(u32, p.tex_row_bytes);
   // Alpha byte lanes of the promoted halves (bytes 4k + 3); the halves split
   // at vl / 2, a multiple of 4, so one mask serves both.
   const auto alpha_lanes =
       hn::Eq(hn::And(hn::Iota(d16, 0), hn::Set(d16, uint16_t{3})),
              hn::Set(d16, uint16_t{3}));
 
-  const uint8_t* texels = p.texels;
   // Texture -> target color-space transform: when active the fetch writes
   // channel-planar sampled floats and ColorTransformBlock quantizes them
   // (single quantization, scalar mix untouched); the noop path keeps the
   // legacy byte pipelines bit-identical.
   const bool has_transform = !p.transform.IsNoop();
+  const bool has_mip2 = p.texels_mip2 != nullptr;
   alignas(HWY_MAX_BYTES) float chan[4][HWY_MAX_BYTES / 4];
+  alignas(HWY_MAX_BYTES) float chan2[4][HWY_MAX_BYTES / 4];
 
   size_t px = 0;
   for (; px < count; px += group) {
@@ -2078,20 +2094,18 @@ static void ImageRunKernelT(uint8_t* HWY_RESTRICT dst, const ImageParams* ip,
                                    hn::Iota(i32, 0))),
         k05);
     // The uv chain must round exactly like the compiled scalar MapPoint,
-    // term by term. On ARM LLVM contracts that expression into
-    // fmadd(fx, m00, fy * m01): the FIRST product fuses, the second stays
-    // pre-rounded (verified against the built sampler) - match that operand
-    // order exactly. On x86 the scalar sampler is never contracted (no FMA
-    // at the baseline ISA, and -ffp-contract=off on clang/GCC), so the lanes
-    // stay unfused there: Highway's MulAdd is a real FMA in the AVX2 copy
-    // and the resulting 1-ulp uv drift shifts bilinear taps by one unit.
-#if HWY_ARCH_X86
+    // term by term. sw_span_brush.cc (the scalar sampler's TU) compiles with
+    // -ffp-contract=off, so the sampler is NEVER contracted on any platform
+    // and the lanes stay unfused here too: Highway's MulAdd is a real FMA on
+    // FMA-capable targets (NEON included), and its 1-2 ulp uv drift shifts
+    // bilinear taps at boundary pixels - caught by a 4-wide texture probe
+    // where all four taps collapse onto one texel and the weight sum rounds
+    // across the truncation boundary. (Historically the ARM sampler WAS
+    // contracted when the kernels were written; the -ffp-contract flag that
+    // unfused it landed later, stranding the NEON MulAdd - the same class
+    // of drift bacdddad fixed for x86.)
     auto u = hn::Add(hn::Add(hn::Mul(fx, m00), hn::Mul(fy, m01)), m02);
     auto v = hn::Add(hn::Add(hn::Mul(fx, m10), hn::Mul(fy, m11)), m12);
-#else
-    auto u = hn::Add(hn::MulAdd(fx, m00, hn::Mul(fy, m01)), m02);
-    auto v = hn::Add(hn::MulAdd(fx, m10, hn::Mul(fy, m11)), m12);
-#endif
     // Decal early-out on the raw uv, before remapping (scalar GetColor
     // order): out-of-range decal axes sample as transparent.
     auto decal_mask = hn::MaskFalse(f32);
@@ -2105,167 +2119,198 @@ static void ImageRunKernelT(uint8_t* HWY_RESTRICT dst, const ImageParams* ip,
     v = RemapTileLanes(v, p.y_tile_mode);
 
     // ---- fetch ---------------------------------------------------------
+    // Both mipmap levels (when a trilinear pair rides the params) run this
+    // same fetch at the same remapped uv - only the texels/dims/stride and
+    // the output buffers differ per level - and the integer blend below
+    // mixes the two quantized words exactly like CalculateColor's
+    // PMColorWeightedSum tail.
     alignas(HWY_MAX_BYTES) uint32_t words[HWY_MAX_BYTES / 4];
-    if constexpr (!kLinear) {
-      // Nearest: the scalar sampler truncates the scaled coordinate into
-      // uint32 (glm::clamp<uint32_t> on a non-negative value) and clamps to
-      // the last texel.
-      const auto ix = hn::Min(
-          hn::Max(hn::ConvertTo(i32, hn::Mul(u, tex_w)), i_zero), w_last);
-      const auto iy = hn::Min(
-          hn::Max(hn::ConvertTo(i32, hn::Mul(v, tex_h)), i_zero), h_last);
-      const auto off = hn::Add(hn::Mul(hn::BitCast(u32, iy), row_bytes),
-                               hn::Mul(hn::BitCast(u32, ix), k4));
-      alignas(HWY_MAX_BYTES) uint32_t offs[HWY_MAX_BYTES / 4];
-      hn::Store(off, u32, offs);
-      if (!has_transform) {
-        for (size_t j = 0; j < group; j++) {
-          words[j] = LoadTexelWord(texels + offs[j]);
+    alignas(HWY_MAX_BYTES) uint32_t words2[HWY_MAX_BYTES / 4];
+    for (int level = 0; level < (has_mip2 ? 2 : 1); level++) {
+      const uint8_t* texels_l = level == 0 ? p.texels : p.texels_mip2;
+      const int32_t tw = level == 0 ? p.tex_width : p.tex_mip2_width;
+      const int32_t th = level == 0 ? p.tex_height : p.tex_mip2_height;
+      uint32_t* out_words = level == 0 ? words : words2;
+      float (*chan_l)[HWY_MAX_BYTES / 4] = level == 0 ? chan : chan2;
+      const auto tex_w_l = hn::Set(f32, static_cast<float>(tw));
+      const auto tex_h_l = hn::Set(f32, static_cast<float>(th));
+      const auto w_last_l = hn::Set(i32, tw - 1);
+      const auto h_last_l = hn::Set(i32, th - 1);
+      const auto row_bytes_l =
+          hn::Set(u32, level == 0 ? p.tex_row_bytes : p.tex_mip2_row_bytes);
+      if constexpr (!kLinear) {
+        // Nearest: the scalar sampler truncates the scaled coordinate into
+        // uint32 (glm::clamp<uint32_t> on a non-negative value) and clamps to
+        // the last texel.
+        const auto ix = hn::Min(
+            hn::Max(hn::ConvertTo(i32, hn::Mul(u, tex_w_l)), i_zero), w_last_l);
+        const auto iy = hn::Min(
+            hn::Max(hn::ConvertTo(i32, hn::Mul(v, tex_h_l)), i_zero), h_last_l);
+        const auto off = hn::Add(hn::Mul(hn::BitCast(u32, iy), row_bytes_l),
+                                 hn::Mul(hn::BitCast(u32, ix), k4));
+        alignas(HWY_MAX_BYTES) uint32_t offs[HWY_MAX_BYTES / 4];
+        hn::Store(off, u32, offs);
+        if (!has_transform) {
+          for (size_t j = 0; j < group; j++) {
+            out_words[j] = LoadTexelWord(texels_l + offs[j]);
+          }
+        } else {
+          // Color4fFromColor on the texel bytes (byte position c of the
+          // texture word, logical channel after the order fix below), then
+          // the vector conversion block.
+          for (size_t j = 0; j < group; j++) {
+            const uint32_t w = LoadTexelWord(texels_l + offs[j]);
+            for (int c = 0; c < 4; c++) {
+              chan_l[c][j] = static_cast<float>((w >> (c * 8)) & 0xff) / 255.f;
+            }
+          }
+          // Byte position 0 is R on kRGBA textures and B on kBGRA; feed the
+          // block the logical channels.
+          const auto pos0 = hn::LoadU(f32, chan_l[0]);
+          const auto pos2 = hn::LoadU(f32, chan_l[2]);
+          hn::StoreU(
+              ColorTransformBlock(f32, i32, u32, p.tex_bgra != 0 ? pos2 : pos0,
+                                  hn::LoadU(f32, chan_l[1]),
+                                  p.tex_bgra != 0 ? pos0 : pos2,
+                                  hn::LoadU(f32, chan_l[3]), p.transform,
+                                  p.src_premul != 0, p.tex_bgra != 0),
+              u32, out_words);
         }
       } else {
-        // Color4fFromColor on the texel bytes (byte position c of the
-        // texture word, logical channel after the order fix below), then
-        // the vector conversion block.
+        // Bilinear, mirroring SampleUnitLinear exactly: taps at
+        // floor(coord - 0.5) and +1, the fraction kept as the raw float
+        // difference, kRepeat taps wrapped, every other mode clamped, and the
+        // 4-term combination in the scalar expression's association.
+        const auto txm = hn::Sub(hn::Mul(u, tex_w_l), k05);
+        const auto tym = hn::Sub(hn::Mul(v, tex_h_l), k05);
+        const auto i0f = hn::Floor(txm);
+        const auto j0f = hn::Floor(tym);
+        const auto a = hn::Sub(txm, i0f);
+        const auto b = hn::Sub(tym, j0f);
+        auto i0 = hn::ConvertTo(i32, i0f);
+        auto j0 = hn::ConvertTo(i32, j0f);
+        auto i1 = hn::Add(i0, hn::Set(i32, 1));
+        auto j1 = hn::Add(j0, hn::Set(i32, 1));
+        // kRepeat wraps the taps; glm::mod over the reachable range [-1, dim]
+        // reduces to conditional adds.
+        if (x_repeat) {
+          const auto tw32 = hn::Set(i32, tw);
+          i0 = hn::IfThenElse(hn::Lt(i0, i_zero), hn::Add(i0, tw32), i0);
+          i1 = hn::IfThenElse(hn::Ge(i1, tw32), hn::Sub(i1, tw32), i1);
+        }
+        if (y_repeat) {
+          const auto th32 = hn::Set(i32, th);
+          j0 = hn::IfThenElse(hn::Lt(j0, i_zero), hn::Add(j0, th32), j0);
+          j1 = hn::IfThenElse(hn::Ge(j1, th32), hn::Sub(j1, th32), j1);
+        }
+        // All modes clamp the taps into the texture (SampleXY's clamp; also
+        // bounds indices that a degenerate uv could push out of range).
+        i0 = hn::Min(hn::Max(i0, i_zero), w_last_l);
+        i1 = hn::Min(hn::Max(i1, i_zero), w_last_l);
+        j0 = hn::Min(hn::Max(j0, i_zero), h_last_l);
+        j1 = hn::Min(hn::Max(j1, i_zero), h_last_l);
+
+        // Non-negative after the clamp, so the i32 -> u32 bit cast is exact.
+        const auto ox0 = hn::Mul(hn::BitCast(u32, i0), k4);
+        const auto ox1 = hn::Mul(hn::BitCast(u32, i1), k4);
+        const auto oy0 = hn::Mul(hn::BitCast(u32, j0), row_bytes_l);
+        const auto oy1 = hn::Mul(hn::BitCast(u32, j1), row_bytes_l);
+        alignas(HWY_MAX_BYTES) uint32_t offs00[HWY_MAX_BYTES / 4];
+        alignas(HWY_MAX_BYTES) uint32_t offs10[HWY_MAX_BYTES / 4];
+        alignas(HWY_MAX_BYTES) uint32_t offs01[HWY_MAX_BYTES / 4];
+        alignas(HWY_MAX_BYTES) uint32_t offs11[HWY_MAX_BYTES / 4];
+        hn::Store(hn::Add(oy0, ox0), u32, offs00);
+        hn::Store(hn::Add(oy0, ox1), u32, offs10);
+        hn::Store(hn::Add(oy1, ox0), u32, offs01);
+        hn::Store(hn::Add(oy1, ox1), u32, offs11);
+        alignas(HWY_MAX_BYTES) float aa[HWY_MAX_BYTES / 4];
+        alignas(HWY_MAX_BYTES) float bb[HWY_MAX_BYTES / 4];
+        hn::Store(a, f32, aa);
+        hn::Store(b, f32, bb);
+
+        alignas(HWY_MAX_BYTES) uint32_t t00[HWY_MAX_BYTES / 4];
+        alignas(HWY_MAX_BYTES) uint32_t t10[HWY_MAX_BYTES / 4];
+        alignas(HWY_MAX_BYTES) uint32_t t01[HWY_MAX_BYTES / 4];
+        alignas(HWY_MAX_BYTES) uint32_t t11[HWY_MAX_BYTES / 4];
         for (size_t j = 0; j < group; j++) {
-          const uint32_t w = LoadTexelWord(texels + offs[j]);
+          t00[j] = LoadTexelWord(texels_l + offs00[j]);
+          t10[j] = LoadTexelWord(texels_l + offs10[j]);
+          t01[j] = LoadTexelWord(texels_l + offs01[j]);
+          t11[j] = LoadTexelWord(texels_l + offs11[j]);
+        }
+        for (size_t j = 0; j < group; j++) {
+          // Color4fFromColor on the memory bytes (words are 0xAABBGGRR, bytes
+          // R, G, B, A), the SampleUnitLinear float combination in its exact
+          // expression order, then either the Color4fToColor quantization
+          // (clamp(v * 255, 0, 255), truncating cast) or, when a color-space
+          // transform is active, the sampled floats parked channel-planar for
+          // the vector conversion block (single quantization, after the
+          // transform).
+          const float fa = aa[j];
+          const float fb = bb[j];
+          const float w00 = (1.f - fa) * (1.f - fb);
+          const float w10 = fa * (1.f - fb);
+          const float w01 = (1.f - fa) * fb;
+          const float w11 = fa * fb;
+          const uint32_t c00 = t00[j];
+          const uint32_t c10 = t10[j];
+          const uint32_t c01 = t01[j];
+          const uint32_t c11 = t11[j];
+          float ch[4];
           for (int c = 0; c < 4; c++) {
-            chan[c][j] = static_cast<float>((w >> (c * 8)) & 0xff) / 255.f;
+            const float v00 =
+                static_cast<float>((c00 >> (c * 8)) & 0xff) / 255.f;
+            const float v10 =
+                static_cast<float>((c10 >> (c * 8)) & 0xff) / 255.f;
+            const float v01 =
+                static_cast<float>((c01 >> (c * 8)) & 0xff) / 255.f;
+            const float v11 =
+                static_cast<float>((c11 >> (c * 8)) & 0xff) / 255.f;
+            // The four products stay in separate statements: the scalar
+            // sampler rounds each product through glm's component-wise
+            // operators before summing, and letting the compiler contract
+            // this chain into fma (it does, even at -O0) changes the
+            // last-bit rounding of the mix.
+            const float t0 = w00 * v00;
+            const float t1 = w10 * v10;
+            const float t2 = w01 * v01;
+            const float t3 = w11 * v11;
+            const float mixed = t0 + t1 + t2 + t3;
+            if (!has_transform) {
+              const float scaled =
+                  std::min(255.f, std::max(0.f, mixed * 255.f));
+              ch[c] = static_cast<float>(static_cast<uint32_t>(scaled));
+            } else {
+              ch[c] = mixed;
+              chan_l[c][j] = mixed;
+            }
           }
-        }
-        // Byte position 0 is R on kRGBA textures and B on kBGRA; feed the
-        // block the logical channels.
-        const auto pos0 = hn::LoadU(f32, chan[0]);
-        const auto pos2 = hn::LoadU(f32, chan[2]);
-        hn::StoreU(ColorTransformBlock(
-                       f32, i32, u32, p.tex_bgra != 0 ? pos2 : pos0,
-                       hn::LoadU(f32, chan[1]), p.tex_bgra != 0 ? pos0 : pos2,
-                       hn::LoadU(f32, chan[3]), p.transform, p.src_premul != 0,
-                       p.tex_bgra != 0),
-                   u32, words);
-      }
-    } else {
-      // Bilinear, mirroring SampleUnitLinear exactly: taps at
-      // floor(coord - 0.5) and +1, the fraction kept as the raw float
-      // difference, kRepeat taps wrapped, every other mode clamped, and the
-      // 4-term combination in the scalar expression's association.
-      const auto txm = hn::Sub(hn::Mul(u, tex_w), k05);
-      const auto tym = hn::Sub(hn::Mul(v, tex_h), k05);
-      const auto i0f = hn::Floor(txm);
-      const auto j0f = hn::Floor(tym);
-      const auto a = hn::Sub(txm, i0f);
-      const auto b = hn::Sub(tym, j0f);
-      auto i0 = hn::ConvertTo(i32, i0f);
-      auto j0 = hn::ConvertTo(i32, j0f);
-      auto i1 = hn::Add(i0, hn::Set(i32, 1));
-      auto j1 = hn::Add(j0, hn::Set(i32, 1));
-      // kRepeat wraps the taps; glm::mod over the reachable range [-1, dim]
-      // reduces to conditional adds.
-      if (x_repeat) {
-        const auto tw32 = hn::Set(i32, p.tex_width);
-        i0 = hn::IfThenElse(hn::Lt(i0, i_zero), hn::Add(i0, tw32), i0);
-        i1 = hn::IfThenElse(hn::Ge(i1, tw32), hn::Sub(i1, tw32), i1);
-      }
-      if (y_repeat) {
-        const auto th32 = hn::Set(i32, p.tex_height);
-        j0 = hn::IfThenElse(hn::Lt(j0, i_zero), hn::Add(j0, th32), j0);
-        j1 = hn::IfThenElse(hn::Ge(j1, th32), hn::Sub(j1, th32), j1);
-      }
-      // All modes clamp the taps into the texture (SampleXY's clamp; also
-      // bounds indices that a degenerate uv could push out of range).
-      i0 = hn::Min(hn::Max(i0, i_zero), w_last);
-      i1 = hn::Min(hn::Max(i1, i_zero), w_last);
-      j0 = hn::Min(hn::Max(j0, i_zero), h_last);
-      j1 = hn::Min(hn::Max(j1, i_zero), h_last);
-
-      // Non-negative after the clamp, so the i32 -> u32 bit cast is exact.
-      const auto ox0 = hn::Mul(hn::BitCast(u32, i0), k4);
-      const auto ox1 = hn::Mul(hn::BitCast(u32, i1), k4);
-      const auto oy0 = hn::Mul(hn::BitCast(u32, j0), row_bytes);
-      const auto oy1 = hn::Mul(hn::BitCast(u32, j1), row_bytes);
-      alignas(HWY_MAX_BYTES) uint32_t offs00[HWY_MAX_BYTES / 4];
-      alignas(HWY_MAX_BYTES) uint32_t offs10[HWY_MAX_BYTES / 4];
-      alignas(HWY_MAX_BYTES) uint32_t offs01[HWY_MAX_BYTES / 4];
-      alignas(HWY_MAX_BYTES) uint32_t offs11[HWY_MAX_BYTES / 4];
-      hn::Store(hn::Add(oy0, ox0), u32, offs00);
-      hn::Store(hn::Add(oy0, ox1), u32, offs10);
-      hn::Store(hn::Add(oy1, ox0), u32, offs01);
-      hn::Store(hn::Add(oy1, ox1), u32, offs11);
-      alignas(HWY_MAX_BYTES) float aa[HWY_MAX_BYTES / 4];
-      alignas(HWY_MAX_BYTES) float bb[HWY_MAX_BYTES / 4];
-      hn::Store(a, f32, aa);
-      hn::Store(b, f32, bb);
-
-      alignas(HWY_MAX_BYTES) uint32_t t00[HWY_MAX_BYTES / 4];
-      alignas(HWY_MAX_BYTES) uint32_t t10[HWY_MAX_BYTES / 4];
-      alignas(HWY_MAX_BYTES) uint32_t t01[HWY_MAX_BYTES / 4];
-      alignas(HWY_MAX_BYTES) uint32_t t11[HWY_MAX_BYTES / 4];
-      for (size_t j = 0; j < group; j++) {
-        t00[j] = LoadTexelWord(texels + offs00[j]);
-        t10[j] = LoadTexelWord(texels + offs10[j]);
-        t01[j] = LoadTexelWord(texels + offs01[j]);
-        t11[j] = LoadTexelWord(texels + offs11[j]);
-      }
-      for (size_t j = 0; j < group; j++) {
-        // Color4fFromColor on the memory bytes (words are 0xAABBGGRR, bytes
-        // R, G, B, A), the SampleUnitLinear float combination in its exact
-        // expression order, then either the Color4fToColor quantization
-        // (clamp(v * 255, 0, 255), truncating cast) or, when a color-space
-        // transform is active, the sampled floats parked channel-planar for
-        // the vector conversion block (single quantization, after the
-        // transform).
-        const float fa = aa[j];
-        const float fb = bb[j];
-        const float w00 = (1.f - fa) * (1.f - fb);
-        const float w10 = fa * (1.f - fb);
-        const float w01 = (1.f - fa) * fb;
-        const float w11 = fa * fb;
-        const uint32_t c00 = t00[j];
-        const uint32_t c10 = t10[j];
-        const uint32_t c01 = t01[j];
-        const uint32_t c11 = t11[j];
-        float ch[4];
-        for (int c = 0; c < 4; c++) {
-          const float v00 = static_cast<float>((c00 >> (c * 8)) & 0xff) / 255.f;
-          const float v10 = static_cast<float>((c10 >> (c * 8)) & 0xff) / 255.f;
-          const float v01 = static_cast<float>((c01 >> (c * 8)) & 0xff) / 255.f;
-          const float v11 = static_cast<float>((c11 >> (c * 8)) & 0xff) / 255.f;
-          // The four products stay in separate statements: the scalar
-          // sampler rounds each product through glm's component-wise
-          // operators before summing, and letting the compiler contract
-          // this chain into fma (it does, even at -O0) changes the
-          // last-bit rounding of the mix.
-          const float t0 = w00 * v00;
-          const float t1 = w10 * v10;
-          const float t2 = w01 * v01;
-          const float t3 = w11 * v11;
-          const float mixed = t0 + t1 + t2 + t3;
           if (!has_transform) {
-            const float scaled = std::min(255.f, std::max(0.f, mixed * 255.f));
-            ch[c] = static_cast<float>(static_cast<uint32_t>(scaled));
-          } else {
-            ch[c] = mixed;
-            chan[c][j] = mixed;
+            out_words[j] = static_cast<uint32_t>(ch[0]) |
+                           (static_cast<uint32_t>(ch[1]) << 8) |
+                           (static_cast<uint32_t>(ch[2]) << 16) |
+                           (static_cast<uint32_t>(ch[3]) << 24);
           }
         }
-        if (!has_transform) {
-          words[j] = static_cast<uint32_t>(ch[0]) |
-                     (static_cast<uint32_t>(ch[1]) << 8) |
-                     (static_cast<uint32_t>(ch[2]) << 16) |
-                     (static_cast<uint32_t>(ch[3]) << 24);
+        if (has_transform) {
+          // Position 0 is R on kRGBA textures and B on kBGRA; feed the block
+          // the logical channels.
+          const auto pos0 = hn::LoadU(f32, chan_l[0]);
+          const auto pos2 = hn::LoadU(f32, chan_l[2]);
+          hn::StoreU(
+              ColorTransformBlock(f32, i32, u32, p.tex_bgra != 0 ? pos2 : pos0,
+                                  hn::LoadU(f32, chan_l[1]),
+                                  p.tex_bgra != 0 ? pos0 : pos2,
+                                  hn::LoadU(f32, chan_l[3]), p.transform,
+                                  p.src_premul != 0, p.tex_bgra != 0),
+              u32, out_words);
         }
       }
-      if (has_transform) {
-        // Position 0 is R on kRGBA textures and B on kBGRA; feed the block
-        // the logical channels.
-        const auto pos0 = hn::LoadU(f32, chan[0]);
-        const auto pos2 = hn::LoadU(f32, chan[2]);
-        hn::StoreU(ColorTransformBlock(
-                       f32, i32, u32, p.tex_bgra != 0 ? pos2 : pos0,
-                       hn::LoadU(f32, chan[1]), p.tex_bgra != 0 ? pos0 : pos2,
-                       hn::LoadU(f32, chan[3]), p.transform, p.src_premul != 0,
-                       p.tex_bgra != 0),
-                   u32, words);
-      }
+    }
+    if (has_mip2) {
+      hn::Store(MipBlendWords(hn::Load(u32, words), hn::Load(u32, words2),
+                              p.mip_weight),
+                u32, words);
     }
     // ---- folds + blend ---------------------------------------------------
     const auto w32 = hn::Load(u32, words);

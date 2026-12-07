@@ -524,26 +524,17 @@ uint32_t ReferenceTransformWord(const ColorTransformParams& t,
                                 const float* pos_in, bool src_premul,
                                 bool tex_bgra);
 
-uint32_t ReferenceImageColor(const ImageParams& p, int32_t x, int32_t y) {
-  const float fx = x + 0.5f;
-  const float fy = y + 0.5f;
-  // MapPoint: (fx * sx + fy * skx) + tx, left-associative.
-  const float u = (fx * p.m00 + fy * p.m01) + p.m02;
-  const float v = (fx * p.m10 + fy * p.m11) + p.m12;
-  // Decal early-out on the raw uv, before remapping (GetColor order).
-  if ((p.x_tile_mode == static_cast<int32_t>(TileMode::kDecal) &&
-       (u < 0.f || u >= 1.f)) ||
-      (p.y_tile_mode == static_cast<int32_t>(TileMode::kDecal) &&
-       (v < 0.f || v >= 1.f))) {
-    return 0;
-  }
-  const float uu = ReferenceImageRemap(u, p.x_tile_mode);
-  const float vv = ReferenceImageRemap(v, p.y_tile_mode);
-
-  const auto texel = [&p](int32_t ix, int32_t iy) {
+// One mip level's scalar fetch: sample (nearest / bilinear, the exact
+// scalar sampler expression order), the optional color-space conversion,
+// then the unpremul premul fold - everything GetColor + ColorToPMColor do
+// for a single level, parameterized over the level's texels/dims/stride.
+uint32_t ReferenceImageLevelColor(const ImageParams& p, const uint8_t* texels,
+                                  uint32_t row_bytes, int32_t tex_w,
+                                  int32_t tex_h, float uu, float vv) {
+  const auto texel = [&](int32_t ix, int32_t iy) {
     uint32_t word;
     memcpy(&word,
-           p.texels + static_cast<size_t>(iy) * p.tex_row_bytes +
+           texels + static_cast<size_t>(iy) * row_bytes +
                static_cast<size_t>(ix) * 4,
            4);
     return word;
@@ -554,12 +545,10 @@ uint32_t ReferenceImageColor(const ImageParams& p, int32_t x, int32_t y) {
   if (!p.bilinear) {
     // Nearest: truncating uint32 convert (the value is non-negative after
     // the remap), clamped to the last texel.
-    const uint32_t ix =
-        std::min<uint32_t>(static_cast<uint32_t>(uu * p.tex_width),
-                           static_cast<uint32_t>(p.tex_width - 1));
-    const uint32_t iy =
-        std::min<uint32_t>(static_cast<uint32_t>(vv * p.tex_height),
-                           static_cast<uint32_t>(p.tex_height - 1));
+    const uint32_t ix = std::min<uint32_t>(static_cast<uint32_t>(uu * tex_w),
+                                           static_cast<uint32_t>(tex_w - 1));
+    const uint32_t iy = std::min<uint32_t>(static_cast<uint32_t>(vv * tex_h),
+                                           static_cast<uint32_t>(tex_h - 1));
     const uint32_t word =
         texel(static_cast<int32_t>(ix), static_cast<int32_t>(iy));
     for (int c = 0; c < 4; c++) {
@@ -570,8 +559,8 @@ uint32_t ReferenceImageColor(const ImageParams& p, int32_t x, int32_t y) {
       posf[c] = ch[c] / 255.f;
     }
   } else {
-    const float tx = uu * p.tex_width;
-    const float ty = vv * p.tex_height;
+    const float tx = uu * tex_w;
+    const float ty = vv * tex_h;
     const float txm = tx - 0.5f;
     const float tym = ty - 0.5f;
     const float a = txm - std::floor(txm);
@@ -589,15 +578,15 @@ uint32_t ReferenceImageColor(const ImageParams& p, int32_t x, int32_t y) {
       }
     };
     if (p.x_tile_mode == static_cast<int32_t>(TileMode::kRepeat)) {
-      wrap(i0, i1, p.tex_width);
+      wrap(i0, i1, tex_w);
     }
     if (p.y_tile_mode == static_cast<int32_t>(TileMode::kRepeat)) {
-      wrap(j0, j1, p.tex_height);
+      wrap(j0, j1, tex_h);
     }
-    i0 = std::min(std::max(i0, 0), p.tex_width - 1);
-    i1 = std::min(std::max(i1, 0), p.tex_width - 1);
-    j0 = std::min(std::max(j0, 0), p.tex_height - 1);
-    j1 = std::min(std::max(j1, 0), p.tex_height - 1);
+    i0 = std::min(std::max(i0, 0), tex_w - 1);
+    i1 = std::min(std::max(i1, 0), tex_w - 1);
+    j0 = std::min(std::max(j0, 0), tex_h - 1);
+    j1 = std::min(std::max(j1, 0), tex_h - 1);
     const uint32_t c00 = texel(i0, j0);
     const uint32_t c10 = texel(i1, j0);
     const uint32_t c01 = texel(i0, j1);
@@ -660,6 +649,38 @@ uint32_t ReferenceImageColor(const ImageParams& p, int32_t x, int32_t y) {
   return out[0] | (out[1] << 8) | (out[2] << 16) | (out[3] << 24);
 }
 
+uint32_t ReferenceImageColor(const ImageParams& p, int32_t x, int32_t y) {
+  const float fx = x + 0.5f;
+  const float fy = y + 0.5f;
+  // MapPoint: (fx * sx + fy * skx) + tx, left-associative.
+  const float u = (fx * p.m00 + fy * p.m01) + p.m02;
+  const float v = (fx * p.m10 + fy * p.m11) + p.m12;
+  // Decal early-out on the raw uv, before remapping (GetColor order).
+  if ((p.x_tile_mode == static_cast<int32_t>(TileMode::kDecal) &&
+       (u < 0.f || u >= 1.f)) ||
+      (p.y_tile_mode == static_cast<int32_t>(TileMode::kDecal) &&
+       (v < 0.f || v >= 1.f))) {
+    return 0;
+  }
+  const float uu = ReferenceImageRemap(u, p.x_tile_mode);
+  const float vv = ReferenceImageRemap(v, p.y_tile_mode);
+  uint32_t word = ReferenceImageLevelColor(p, p.texels, p.tex_row_bytes,
+                                           p.tex_width, p.tex_height, uu, vv);
+  if (p.texels_mip2 != nullptr) {
+    // CalculateColor's trilinear tail: the second level samples the same
+    // uv, both levels quantize independently, and the words blend with
+    // PMColorWeightedSum's joint round. The helper is per-channel
+    // symmetric, so applying it to texture-order words is byte-identical
+    // to the scalar chain's PMColor words.
+    const uint32_t second =
+        ReferenceImageLevelColor(p, p.texels_mip2, p.tex_mip2_row_bytes,
+                                 p.tex_mip2_width, p.tex_mip2_height, uu, vv);
+    word = PMColorWeightedSum(word, uint32_t{255} - p.mip_weight, second,
+                              p.mip_weight);
+  }
+  return word;
+}
+
 // Coverage fold + real PorterDuffBlend over memory words, mirroring the
 // legacy brush -> BlendPixelH boundary.
 uint32_t ReferenceImageBlend(BlendMode mode, uint32_t src_mem, uint32_t dst_mem,
@@ -712,6 +733,48 @@ bool ValidateImages() {
                            static_cast<int32_t>(TileMode::kMirror),
                            static_cast<int32_t>(TileMode::kDecal)};
   const int orders[4][2] = {{0, 0}, {1, 1}, {0, 1}, {1, 0}};
+  // One (params, rows) comparison against the reference twin: both blend
+  // modes, two paint alphas, rows across and past the texture.
+  const auto probe = [&](const ImageParams& p) {
+    ImageParams q = p;
+    for (BlendMode mode : {BlendMode::kSrc, BlendMode::kSrcOver}) {
+      for (uint32_t alpha : {255u, 128u}) {
+        // The value drives the paint alpha for both modes; the span
+        // cover only for SrcOver (the runtime gate keeps kSrc at full
+        // coverage - its kernel stores without interpolating).
+        q.global_alpha = static_cast<uint8_t>(alpha);
+        const uint32_t cover = mode == BlendMode::kSrcOver ? alpha : 255u;
+        for (int32_t y : {0, 3, 17}) {
+          constexpr int32_t kCount = 37;
+          uint32_t dst[kCount];
+          uint32_t expect[kCount];
+          const bool dst_bgra = q.dst_bgra != 0;
+          const bool mixed = q.tex_bgra != q.dst_bgra;
+          for (int32_t i = 0; i < kCount; i++) {
+            dst[i] = ColorToPMColor(
+                static_cast<uint32_t>(i * 2654435761u + 0x40404040u));
+            // ReferenceImageColor returns the texture's lane order; a
+            // mixed draw swaps it into the destination order at fetch.
+            uint32_t src_mem = ReferenceImageColor(q, i, y);
+            if (mixed) {
+              src_mem = PMColorSwapRB(src_mem);
+            }
+            expect[i] = ReferenceImageBlend(
+                mode, src_mem, dst[i], static_cast<uint8_t>(alpha),
+                static_cast<uint8_t>(cover), dst_bgra);
+          }
+          ImageKernelFn kernel = SelectImageKernel(q, mode);
+          kernel(reinterpret_cast<uint8_t*>(dst), &q, 0, y, kCount, cover);
+          for (int32_t i = 0; i < kCount; i++) {
+            if (dst[i] != expect[i]) {
+              return false;
+            }
+          }
+        }
+      }
+    }
+    return true;
+  };
   for (int alpha_type = 0; alpha_type < 2; alpha_type++) {
     for (int filter = 0; filter < 2; filter++) {
       for (int t = 0; t < 4; t++) {
@@ -733,42 +796,65 @@ bool ValidateImages() {
           p.y_tile_mode = tiles[(t + 1) % 4];
           p.bilinear = filter == 1;
           p.src_premul = alpha_type == 1;
-          for (BlendMode mode : {BlendMode::kSrc, BlendMode::kSrcOver}) {
-            for (uint32_t alpha : {255u, 128u}) {
-              // The value drives the paint alpha for both modes; the span
-              // cover only for SrcOver (the runtime gate keeps kSrc at full
-              // coverage - its kernel stores without interpolating).
-              p.global_alpha = static_cast<uint8_t>(alpha);
-              const uint32_t cover = mode == BlendMode::kSrcOver ? alpha : 255u;
-              for (int32_t y : {0, 3, 17}) {
-                constexpr int32_t kCount = 37;
-                uint32_t dst[kCount];
-                uint32_t expect[kCount];
-                const bool dst_bgra = p.dst_bgra != 0;
-                const bool mixed = p.tex_bgra != p.dst_bgra;
-                for (int32_t i = 0; i < kCount; i++) {
-                  dst[i] = ColorToPMColor(
-                      static_cast<uint32_t>(i * 2654435761u + 0x40404040u));
-                  // ReferenceImageColor returns the texture's lane order; a
-                  // mixed draw swaps it into the destination order at fetch.
-                  uint32_t src_mem = ReferenceImageColor(p, i, y);
-                  if (mixed) {
-                    src_mem = PMColorSwapRB(src_mem);
-                  }
-                  expect[i] = ReferenceImageBlend(
-                      mode, src_mem, dst[i], static_cast<uint8_t>(alpha),
-                      static_cast<uint8_t>(cover), dst_bgra);
-                }
-                ImageKernelFn kernel = SelectImageKernel(p, mode);
-                kernel(reinterpret_cast<uint8_t*>(dst), &p, 0, y, kCount,
-                       cover);
-                for (int32_t i = 0; i < kCount; i++) {
-                  if (dst[i] != expect[i]) {
-                    return false;
-                  }
-                }
-              }
-            }
+          if (!probe(p)) {
+            return false;
+          }
+        }
+      }
+    }
+  }
+
+  // ---- trilinear probes -------------------------------------------------
+  // A second 4x3 level over the same deterministic words: both filters and
+  // the same tile/order sweep, premul only (mip chains never build for
+  // unpremul textures), weights across the range. The fetched pair blends
+  // inside the kernel - bit-exact against the twin's CalculateColor tail.
+  constexpr int32_t kMip2W = 4;
+  constexpr int32_t kMip2H = 3;
+  constexpr size_t kMip2RowBytes = static_cast<size_t>(kMip2W) * 4;
+  uint8_t mip2_texels[kMip2H * kMip2RowBytes];
+  for (int32_t y = 0; y < kMip2H; y++) {
+    for (int32_t x = 0; x < kMip2W; x++) {
+      const uint32_t hash =
+          (static_cast<uint32_t>(y * kMip2W + x) * 2654435761u) ^ 0x9e37u;
+      const uint32_t alpha = (hash >> 24) % 256;
+      const uint32_t r = hash % (alpha + 1);
+      const uint32_t g = (hash >> 8) % (alpha + 1);
+      const uint32_t b = (hash >> 16) % (alpha + 1);
+      *reinterpret_cast<uint32_t*>(mip2_texels +
+                                   static_cast<size_t>(y) * kMip2RowBytes +
+                                   static_cast<size_t>(x) * 4) =
+          r | (g << 8) | (b << 16) | (alpha << 24);
+    }
+  }
+  for (int filter = 0; filter < 2; filter++) {
+    for (int t = 0; t < 4; t++) {
+      for (const auto& order : orders) {
+        for (uint32_t weight : {1u, 73u, 254u}) {
+          ImageParams p{};
+          p.tex_bgra = order[0];
+          p.dst_bgra = order[1];
+          p.texels = texels;
+          p.tex_row_bytes = kRowBytes;
+          p.tex_width = kTexW;
+          p.tex_height = kTexH;
+          p.texels_mip2 = mip2_texels;
+          p.tex_mip2_row_bytes = kMip2RowBytes;
+          p.tex_mip2_width = kMip2W;
+          p.tex_mip2_height = kMip2H;
+          p.mip_weight = static_cast<uint8_t>(weight);
+          p.m00 = 0.13f;
+          p.m01 = 0.007f;
+          p.m02 = -0.2f;
+          p.m10 = 0.21f;
+          p.m11 = 0.011f;
+          p.m12 = -0.35f;
+          p.x_tile_mode = tiles[t];
+          p.y_tile_mode = tiles[(t + 1) % 4];
+          p.bilinear = filter == 1;
+          p.src_premul = true;
+          if (!probe(p)) {
+            return false;
           }
         }
       }
@@ -2028,6 +2114,11 @@ constexpr int32_t kMaxExactBlitCoord = 16384;
 bool IsPowerOfTwo(int32_t v) { return v > 0 && (v & (v - 1)) == 0; }
 
 bool CanBlit1To1(const ImageParams& p, int32_t& out_dx, int32_t& out_dy) {
+  // A trilinear pair needs the sampled fetch (a 1:1 draw never picks mip
+  // levels, so this is defensive only).
+  if (p.texels_mip2 != nullptr) {
+    return false;
+  }
   if (p.m01 != 0.f || p.m10 != 0.f) {
     return false;
   }
@@ -3379,6 +3470,70 @@ bool ValidateShaderMasks() {
       p.tex_row_bytes = static_cast<uint32_t>(kTexW) * 4;
       p.tex_width = kTexW;
       p.tex_height = kTexH;
+      p.m00 = 0.13f;
+      p.m01 = 0.007f;
+      p.m02 = -0.2f;
+      p.m10 = 0.21f;
+      p.m11 = 0.011f;
+      p.m12 = -0.35f;
+      p.x_tile_mode = static_cast<int32_t>(TileMode::kClamp);
+      p.y_tile_mode = static_cast<int32_t>(TileMode::kRepeat);
+      p.bilinear = true;
+      p.src_premul = true;
+      p.global_alpha = 200;
+      uint32_t dst[kW * kH];
+      uint32_t expect[kW * kH];
+      for (size_t i = 0; i < kW * kH; i++) {
+        dst[i] = ColorToPMColor(static_cast<uint32_t>(i * 2654435761u));
+      }
+      memcpy(expect, dst, sizeof(dst));
+      if (!RunImageMaskRows(p, mode, reinterpret_cast<uint8_t*>(dst), kW * 4,
+                            kW, kH, 1, 0, mask, kW, kW - 2, kH)) {
+        return false;
+      }
+      BlendImageMaskReference(p, mode, reinterpret_cast<uint8_t*>(expect),
+                              kW * 4, kW, kH, 1, 0, mask, kW, kW - 2, kH,
+                              p.dst_bgra != 0);
+      for (size_t i = 0; i < kW * kH; i++) {
+        if (dst[i] != expect[i]) {
+          return false;
+        }
+      }
+    }
+  }
+
+  // Image, trilinear: a 4x3 second level rides the same mask pipeline
+  // (this is the glyph-plan shape the trilinear fetch now serves).
+  constexpr int32_t kMip2W = 4;
+  constexpr int32_t kMip2H = 3;
+  uint8_t mip2_texels[kMip2H * kMip2W * 4];
+  for (int32_t y = 0; y < kMip2H; y++) {
+    for (int32_t x = 0; x < kMip2W; x++) {
+      const uint32_t hash =
+          (static_cast<uint32_t>(y * kMip2W + x) * 2654435761u) ^ 0x9e37u;
+      const uint32_t alpha = 128 + (hash >> 24) % 128;
+      const uint32_t r = (hash >> 8) % (alpha + 1);
+      const uint32_t g = (hash >> 16) % (alpha + 1);
+      const uint32_t b = (hash >> 4) % 200;
+      *reinterpret_cast<uint32_t*>(mip2_texels +
+                                   (static_cast<size_t>(y) * kMip2W + x) * 4) =
+          r | (g << 8) | (b << 16) | (alpha << 24);
+    }
+  }
+  for (int fmt = 0; fmt < 2; fmt++) {
+    for (BlendMode mode : {BlendMode::kSrc, BlendMode::kSrcOver}) {
+      ImageParams p{};
+      p.tex_bgra = fmt;
+      p.dst_bgra = 1 - fmt;
+      p.texels = texels;
+      p.tex_row_bytes = static_cast<uint32_t>(kTexW) * 4;
+      p.tex_width = kTexW;
+      p.tex_height = kTexH;
+      p.texels_mip2 = mip2_texels;
+      p.tex_mip2_row_bytes = static_cast<uint32_t>(kMip2W) * 4;
+      p.tex_mip2_width = kMip2W;
+      p.tex_mip2_height = kMip2H;
+      p.mip_weight = 73;
       p.m00 = 0.13f;
       p.m01 = 0.007f;
       p.m02 = -0.2f;

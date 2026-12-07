@@ -221,15 +221,20 @@ bool BuildGradientDrawParams(Shader::GradientInfo const& info,
                              std::vector<uint32_t>* lut_store);
 
 // Image: the PixmapBrush eligibility gate and params (texture formats,
-// offsets fit, finite transform, nearest/linear sampling, no color-space
-// transform, optional color filter). texture is the wrapped pixmap to draw
-// with; bitmap is the destination surface.
+// offsets fit, finite transform, nearest/linear sampling, optional
+// color-space transform, optional color filter). texture is the wrapped
+// pixmap to draw with; bitmap is the destination surface. mip_second /
+// mip_fraction (the resolved trilinear pair) make the fetch sample both
+// levels and blend them in the kernel; a second level that does not fit the
+// kernel's u32 math declines the whole acceleration.
 bool BuildImageDrawParams(Bitmap* texture, Matrix const& points_to_unit,
                           SamplingOptions const& sampling, TileMode x_tile,
                           TileMode y_tile, float global_alpha,
                           ColorFilter* color_filter, Bitmap* bitmap,
                           std::shared_ptr<const ColorSpace> const& target_space,
-                          sw_accel::ImageParams* params);
+                          sw_accel::ImageParams* params,
+                          Bitmap* mip_second = nullptr,
+                          float mip_fraction = 0.f);
 #endif
 
 }  // namespace skity

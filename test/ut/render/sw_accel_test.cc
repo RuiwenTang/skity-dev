@@ -1832,6 +1832,52 @@ TEST(SWAccel, MipBoxLevelMatchesScalar) {
   }
 }
 
+// The trilinear pair rides the accelerated fetch: both levels sample the
+// same uv, quantize independently, and the words blend inside the kernel
+// with PMColorWeightedSum's joint rounding - bit-exact with CalculateColor's
+// scalar tail. 25/64 is a non-integer minify so the fraction is live; the
+// second panel at 8x picks a deeper pair.
+TEST(SWAccel, MipmapTrilinearCanvasAccelMatchesLegacy) {
+  constexpr int32_t kSrc = 64;
+  constexpr int32_t kDst = 25;
+  skity::Bitmap checker(kSrc, kSrc, skity::AlphaType::kPremul_AlphaType);
+  for (int32_t y = 0; y < kSrc; y++) {
+    for (int32_t x = 0; x < kSrc; x++) {
+      const bool red = ((x / 2) + (y / 2)) % 2 == 0;
+      checker.SetPixel(x, y, red ? skity::Color_RED : skity::Color_BLUE);
+    }
+  }
+  const skity::SamplingOptions sampling{skity::FilterMode::kLinear,
+                                        skity::MipmapMode::kLinear};
+  const auto image = skity::Image::MakeMipmappedImage(checker.GetPixmap());
+  ASSERT_TRUE(image->IsMipmapped());
+
+  auto draw_scene = [&](skity::Canvas* canvas) {
+    canvas->DrawImage(image, skity::Rect::MakeWH(kDst, kDst), sampling,
+                      nullptr);
+    canvas->DrawImage(image, skity::Rect::MakeXYWH(kDst, 0, kDst / 2, kDst / 2),
+                      sampling, nullptr);
+  };
+
+  skity::sw_accel::SetEnabled(false);
+  skity::Bitmap legacy(kDst * 2, kDst, skity::AlphaType::kPremul_AlphaType);
+  auto legacy_canvas = skity::Canvas::MakeSoftwareCanvas(&legacy);
+  draw_scene(legacy_canvas.get());
+  skity::sw_accel::SetEnabled(true);
+
+  skity::Bitmap accel(kDst * 2, kDst, skity::AlphaType::kPremul_AlphaType);
+  auto accel_canvas = skity::Canvas::MakeSoftwareCanvas(&accel);
+  draw_scene(accel_canvas.get());
+
+  const uint32_t* lp = reinterpret_cast<const uint32_t*>(legacy.GetPixelAddr());
+  const uint32_t* ap = reinterpret_cast<const uint32_t*>(accel.GetPixelAddr());
+  for (size_t i = 0; i < static_cast<size_t>(kDst * 2) * kDst; i++) {
+    ASSERT_EQ(lp[i], ap[i]) << "pixel " << i << " (x " << (i % (kDst * 2))
+                            << ", y " << (i / (kDst * 2)) << ")" << std::hex
+                            << ": legacy " << lp[i] << " accel " << ap[i];
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Glyph masks
 // ---------------------------------------------------------------------------

@@ -964,15 +964,15 @@ PixmapBrush::PixmapBrush(std::vector<Span> const& spans, Bitmap* bitmap,
                                         x_tile_mode, y_tile_mode, target_space)
                                   : nullptr) {
 #ifdef SKITY_SW_ACCEL
-  // The mipmap nearest-level pick is transparent below this point: texture_
-  // already wraps the chosen level, so the params carry its texels and dims
-  // (the uv matrix is level-independent). Trilinear has no fetch kernel
-  // yet - CalculateColor's two-sampler blend is the reference path.
-  accel_ok_ =
-      sampler_mip2_ == nullptr &&
-      BuildImageDrawParams(texture_.get(), points_to_unit, sampling,
-                           x_tile_mode, y_tile_mode, global_alpha, color_filter,
-                           bitmap, target_space, &accel_params_);
+  // The mipmap level pick is transparent below this point: texture_ already
+  // wraps the chosen level, so the params carry its texels and dims (the uv
+  // matrix is level-independent), and a trilinear pair rides the fetch
+  // kernel's two-level blend - bit-exact with CalculateColor's tail, which
+  // stays as the scalar fallback.
+  accel_ok_ = BuildImageDrawParams(
+      texture_.get(), points_to_unit, sampling, x_tile_mode, y_tile_mode,
+      global_alpha, color_filter, bitmap, target_space, &accel_params_,
+      texture_mip2_.get(), mip_fraction_);
 #endif
 }
 
@@ -982,7 +982,8 @@ bool BuildImageDrawParams(Bitmap* texture, Matrix const& points_to_unit,
                           TileMode y_tile, float global_alpha,
                           ColorFilter* color_filter, Bitmap* bitmap,
                           std::shared_ptr<const ColorSpace> const& target_space,
-                          sw_accel::ImageParams* params) {
+                          sw_accel::ImageParams* params, Bitmap* mip_second,
+                          float mip_fraction) {
   // Accelerated configurations: kRGBA/kBGRA textures with optional
   // color-space conversion (the kernels run the folded stages on the
   // sampled floats before the quantization), nearest/linear filtering,
@@ -994,6 +995,11 @@ bool BuildImageDrawParams(Bitmap* texture, Matrix const& points_to_unit,
   const bool offsets_fit =
       texture->RowBytes() >= static_cast<size_t>(texture->Width()) * 4 &&
       texture->RowBytes() * texture->Height() <= 0xffffffffull;
+  // The trilinear pair's second level must fit the same u32 offset math.
+  const bool mip2_offsets_fit =
+      mip_second == nullptr ||
+      (mip_second->RowBytes() >= static_cast<size_t>(mip_second->Width()) * 4 &&
+       mip_second->RowBytes() * mip_second->Height() <= 0xffffffffull);
   const float matrix[6] = {
       points_to_unit.GetScaleX(),     points_to_unit.GetSkewX(),
       points_to_unit.GetTranslateX(), points_to_unit.GetSkewY(),
@@ -1007,8 +1013,8 @@ bool BuildImageDrawParams(Bitmap* texture, Matrix const& points_to_unit,
   // from the destination's swaps R/B during the fetch. Unpremul targets keep
   // the scalar path (same gate as the gradient brush).
   const bool ok = texture->Width() >= 1 && texture->Height() >= 1 &&
-                  offsets_fit && finite && !sampling.UseCubic() &&
-                  SWRenderTarget::IsWritable(bitmap) &&
+                  offsets_fit && mip2_offsets_fit && finite &&
+                  !sampling.UseCubic() && SWRenderTarget::IsWritable(bitmap) &&
                   (texture->GetColorType() == ColorType::kRGBA ||
                    texture->GetColorType() == ColorType::kBGRA) &&
                   (bitmap->GetColorType() == ColorType::kRGBA ||
@@ -1036,6 +1042,15 @@ bool BuildImageDrawParams(Bitmap* texture, Matrix const& points_to_unit,
   p.tex_row_bytes = texture->RowBytes();
   p.tex_width = static_cast<int32_t>(texture->Width());
   p.tex_height = static_cast<int32_t>(texture->Height());
+  if (mip_second != nullptr) {
+    p.texels_mip2 = mip_second->GetPixelAddr();
+    p.tex_mip2_row_bytes = mip_second->RowBytes();
+    p.tex_mip2_width = static_cast<int32_t>(mip_second->Width());
+    p.tex_mip2_height = static_cast<int32_t>(mip_second->Height());
+    // CalculateColor's quantization: (fraction * 255 + 0.5), clamped.
+    p.mip_weight = static_cast<uint8_t>(std::min<uint32_t>(
+        255u, static_cast<uint32_t>(mip_fraction * 255.f + 0.5f)));
+  }
   p.m00 = matrix[0];
   p.m01 = matrix[1];
   p.m02 = matrix[2];

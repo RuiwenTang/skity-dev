@@ -1759,6 +1759,47 @@ mipmap 端到端闭环留下的生成侧热点:`BuildNextLevel`(sw_mipmap_chain.
 首次缩小绘制的卡顿等比缩小。kLinear 的 SIMD 三线性 fetch 内核仍为
 登记后续(采样侧,与生成侧独立)。
 
+### mipmap 三线性 fetch 内核 + ARM uv 漂移修复(2026-12-07)
+
+mipmap 链路最后一块:kLinear 三线性采样此前整体拒绝加速
+(PixmapBrush 的 `sampler_mip2_ == nullptr` gate),走标量双采样 +
+`PMColorWeightedSum` 参考链。本次并入 fetch 内核,登记的"SIMD 三线性
+fetch 内核"follow-up 收口:
+
+- **ImageParams 增 5 字段**(texels_mip2/row_bytes/dims/mip_weight);
+  `ImageRunKernelT` 的 fetch 包成按 level 的循环——uv/tile 重映射在外层
+  共享,两级跑同一份位精确采样代码,随后**逐级量化、字级整数混合**
+  (`WeightedSum32`/`JointDiv255` 既有 helpers,联合舍入精确镜像;
+  禁止拆成两个 RoundMul——文件注释早有警告会差 1)。混合后的 words
+  进既有 RB-swap/decal/folds/blend,零改动。staged(其余 blend 模式)
+  与 fused(kSrc/kSrcOver)共用同一 fetch 自动获得;CanBlit1To1 防御性
+  拒绝 mip2。
+- **标量参考孪生**抽出按级参数化的 `ReferenceImageLevelColor`,外层
+  直接调 color_priv 的 `PMColorWeightedSum`(逐通道对称,纹理序字上
+  算术等价)——glyph mask 回退 oracle 同步一致;`MakeGlyphShaderPlan`
+  删除三线性拒绝,plan 增 `pixmap_mip2` pin 防缓存逐出悬垂。
+- **验证器**:ValidateImages 增三线性探针(4×3 第二级 × 权重
+  {1,73,254} × 双滤波 × tile 对 × 双字序,容差 0);ValidateShaderMasks
+  图像腿加 glyph-plan 形态例。
+- **顺带修掉一个既有 ARM bug**:新探针撞上一个边界像素(4×3 纹理四
+  tap 全坍缩到同一 texel,权和跨截断边界),暴露内核非 x86 分支的
+  `MulAdd`(第一乘积融合)与 `-ffp-contract=off` 的标量采样器
+  (sw_span_brush.cc)漂 2 ulp → 罕见边界像素 ±1 字节。历史:11-24
+  写内核时采样器确实被收缩(验证无误);11-27 glyph 工作给
+  sw_span_brush.cc 加 contract-off 静默不收缩化 ARM 采样器;12-02 的
+  bacdddad 只修了 x86 半边("NEON keeps MulAdd"判断过时)。修复=全
+  平台统一不融合;同时给 sw_accel_test/sw_mipmap_test 两个测试 TU
+  补 contract-off 旗标(测试参考链自算 uv 表达式,AppleClang 默认
+  收缩,与被测链漂移——ImageSpansMatchLegacySamplerChain pixel 171
+  即此)。
+
+**实测**(arm64 NEON,512² 内容图→70×70,kLinear filter+mip,
+`BM_SWImageTrilinearDraw*`):**55.4μs vs 77.9μs cpu(1.41×)**——
+双倍 tap 的三线性从此不再整体回退标量。位精确:
+`MipmapTrilinearCanvasAccelMatchesLegacy`(25/64 非整数 minify,
+fraction 活跃)逐位;golden `MipmapMinifyCheckerboard` 右面板
+(kLinear)从标量切到内核,零重录。
+
 ### morphology SIMD 加速闭环(2026-12-04,Erode/Dilate)
 
 DropShadow tint 收尾后 effect 层最后一个全标量热路径(c79084aa

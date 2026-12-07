@@ -58,6 +58,9 @@ struct GlyphShaderPlan {
   std::vector<float> seg_end;
   std::vector<uint32_t> lut;
   std::shared_ptr<Pixmap> pixmap;
+  // Trilinear second level (null otherwise), pinned like pixmap so the
+  // params outlive a cache eviction.
+  std::shared_ptr<Pixmap> pixmap_mip2;
   std::shared_ptr<ColorFilter> color_filter;
 };
 #endif
@@ -1030,27 +1033,31 @@ std::shared_ptr<const GlyphShaderPlan> SWCanvas::MakeGlyphShaderPlan(
     return plan;
   }
   if (descriptor.is_image) {
-    // Glyph image masks only take a nearest level pick: the deferred rows
-    // blend through the fetch kernels, which have no trilinear form yet -
-    // such runs keep the path pipeline (MakeGlyphShaderPlan declines).
+    // Both mip picks are transparent to the deferred rows: the nearest
+    // level swaps in before the params are built, and a trilinear pair
+    // rides the fetch kernel's two-level blend (bit-exact with the brush's
+    // scalar tail, which FillImageMask's reference twin mirrors).
     const SWMipmapSelection mip =
         ResolveSWImageMipmap(descriptor.pixmap, descriptor.mipmapped,
                              descriptor.sampling, descriptor.points_to_unit);
-    if (mip.second_level != nullptr) {
-      return nullptr;
-    }
     // Pin the sampled level (or the base): the params point into it after
     // the draw call returns and the cache entry may be evicted.
     std::shared_ptr<Pixmap> sampled = mip.level ? mip.level : descriptor.pixmap;
     Bitmap texture(sampled);
-    if (!BuildImageDrawParams(
-            &texture, descriptor.points_to_unit, descriptor.sampling,
-            descriptor.x_tile, descriptor.y_tile, descriptor.alpha_f,
-            descriptor.color_filter.get(), bitmap_,
-            bitmap_->GetPixmap()->GetColorSpace(), &plan->img)) {
+    std::unique_ptr<Bitmap> mip2_texture;
+    if (mip.second_level != nullptr) {
+      mip2_texture = std::make_unique<Bitmap>(mip.second_level);
+    }
+    if (!BuildImageDrawParams(&texture, descriptor.points_to_unit,
+                              descriptor.sampling, descriptor.x_tile,
+                              descriptor.y_tile, descriptor.alpha_f,
+                              descriptor.color_filter.get(), bitmap_,
+                              bitmap_->GetPixmap()->GetColorSpace(), &plan->img,
+                              mip2_texture.get(), mip.fraction)) {
       return nullptr;
     }
     plan->pixmap = std::move(sampled);
+    plan->pixmap_mip2 = mip.second_level;
     plan->color_filter = descriptor.color_filter;
     return plan;
   }

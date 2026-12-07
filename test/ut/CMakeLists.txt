@@ -449,4 +449,19 @@ if (${SKITY_VK_BACKEND})
 endif()
 
 
+
+# The accel / mipmap unit tests recompute the reference uv expression
+# ((fx * m00 + fy * m01) + m02) in this TU; without the flag the compiler
+# (AppleClang contracts by default) rounds it away from the
+# -ffp-contract=off scalar chain both the image kernels and the real brush
+# compile with - mirror the production flag on those reference TUs.
+if(CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$")
+    set_property(SOURCE render/sw_accel_test.cc render/sw_mipmap_test.cc
+                 APPEND PROPERTY COMPILE_OPTIONS "-ffp-contract=off")
+    if(CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+        set_property(SOURCE render/sw_accel_test.cc render/sw_mipmap_test.cc
+                     APPEND PROPERTY COMPILE_OPTIONS "/clang:-ffp-contract=off")
+    endif()
+endif()
+
 gtest_add_tests(skity_unit_test "" AUTO)
