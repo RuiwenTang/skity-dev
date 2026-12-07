@@ -117,6 +117,8 @@ HWY_EXPORT(ClampCoverageRowKernel);
 HWY_EXPORT(TintShadowRowKernel);
 HWY_EXPORT(MorphHorizontalKernel);
 HWY_EXPORT(MorphVerticalKernel);
+HWY_EXPORT(MatrixColorFilterRowKernel);
+HWY_EXPORT(GammaColorFilterRowKernel);
 
 namespace {
 
@@ -829,6 +831,7 @@ bool ValidateCoverageOps();
 bool ValidateShaderMasks();
 bool ValidateShadowTint();
 bool ValidateMorphology();
+bool ValidateColorFilterProgram();
 
 void ValidateOnce() {
   // Same deterministic pattern shape as the unit tests: rows longer than a
@@ -1015,7 +1018,8 @@ void ValidateOnce() {
   if (!ValidateGradients() || !ValidateImages() || !ValidateMasks() ||
       !ValidateGradientModes() || !ValidateStackBlur() ||
       !ValidateCoverageOps() || !ValidateShaderMasks() ||
-      !ValidateShadowTint() || !ValidateMorphology()) {
+      !ValidateShadowTint() || !ValidateMorphology() ||
+      !ValidateColorFilterProgram()) {
     return;
   }
   g_available = true;
@@ -1638,6 +1642,107 @@ bool ValidateMorphology() {
   return true;
 }
 
+bool ValidateColorFilterProgram() {
+  // The Matrix / SRGBGamma row kernels against local scalar mirrors of the
+  // OnFilterColor math (this TU has no SKITY_CPU, so the ColorFilter
+  // classes are off limits; the kernels take the raw int16 matrix / table
+  // bytes, and the real tables are shared by pointer identity). First the
+  // truncating /255 two-term magic: the decomposition x / 255 =
+  // hi + (hi + lo) / 255 is exact arithmetic, and the i32-range magic
+  // (t * 32897) >> 23 is proven exhaustively over the whole reachable
+  // t domain (first failure sits at t = 66299, past the 66044 bound).
+  constexpr int64_t kMaxSum = 255ll * 32767 * 4;
+  for (int64_t t = 0; t <= kMaxSum / 65536 + 65535; t++) {
+    if ((t * 32897) >> 23 != t / 255) {
+      return false;
+    }
+  }
+
+  constexpr size_t kN = 73;  // spans the vector and the scalar tail
+  uint32_t row[kN];
+  for (size_t i = 0; i < kN; i++) {
+    row[i] = static_cast<uint32_t>(i * 2654435761u + 0x1020304u);
+  }
+  const uint32_t* scale_table = GetUnPreMultiplyScaleTable();
+
+  // int16 matrices as the filters quantize them: identity, a mild color
+  // matrix with negative coefficients and offsets, and extreme magnitudes
+  // that exercise the magic's full range and the clamps.
+  const int16_t kMatrices[][20] = {
+      {256, 0, 0, 0, 0, 0, 256, 0, 0, 0, 0, 0, 256, 0, 0, 0, 0, 0, 256, 0},
+      {178, -51, 26,  0,  2550, -77, 230, -26, 0,   -5100,
+       26,  -51, 204, 26, 1275, 0,   0,   0,   256, 0},
+      {32767, 0, 0,     0,     -32767, 0,   -32767, 0,   0,    32767,
+       0,     0, 16384, 16384, -32767, 128, 128,    128, -383, 32385},
+  };
+  for (const auto& matrix : kMatrices) {
+    for (int32_t swap = 0; swap <= 1; swap++) {
+      uint32_t out[kN];
+      memcpy(out, row, sizeof(out));
+      HWY_DYNAMIC_DISPATCH(MatrixColorFilterRowKernel)
+      (out, kN, matrix, scale_table, swap);
+      for (size_t i = 0; i < kN; i++) {
+        const uint32_t src = swap != 0 ? PMColorSwapRB(row[i]) : row[i];
+        // Scalar mirror: PMColorToColor, the int16 dot with truncating
+        // /255 + offset + clamp, PremultiplyARGB.
+        const uint32_t a = src >> 24;
+        const uint32_t scale = scale_table[a];
+        const uint32_t c[4] = {(scale * ((src >> 16) & 0xff) + (1 << 23)) >> 24,
+                               (scale * ((src >> 8) & 0xff) + (1 << 23)) >> 24,
+                               (scale * (src & 0xff) + (1 << 23)) >> 24, a};
+        uint8_t dst_u8[4];
+        for (size_t j = 0; j < 4; j++) {
+          const int32_t mul = static_cast<int32_t>(c[0]) * matrix[j * 5] +
+                              static_cast<int32_t>(c[1]) * matrix[j * 5 + 1] +
+                              static_cast<int32_t>(c[2]) * matrix[j * 5 + 2] +
+                              static_cast<int32_t>(c[3]) * matrix[j * 5 + 3];
+          int32_t v = mul / 255 + matrix[j * 5 + 4];
+          v = v < 0 ? 0 : (v > 255 ? 255 : v);
+          dst_u8[j] = static_cast<uint8_t>(v);
+        }
+        uint32_t expect = static_cast<uint32_t>(dst_u8[3]) << 24;
+        expect |= MulDiv255Round(dst_u8[0], dst_u8[3]) << 16;
+        expect |= MulDiv255Round(dst_u8[1], dst_u8[3]) << 8;
+        expect |= MulDiv255Round(dst_u8[2], dst_u8[3]);
+        const uint32_t want = swap != 0 ? PMColorSwapRB(expect) : expect;
+        if (out[i] != want) {
+          return false;
+        }
+      }
+    }
+  }
+
+  // Gamma kernel: an arbitrary non-monotonic test table; the real tables
+  // are the same bytes the scalar path reads (shared pointer).
+  uint8_t lut[256];
+  for (size_t i = 0; i < 256; i++) {
+    lut[i] = static_cast<uint8_t>((i * 37 + 11) ^ (i >> 3));
+  }
+  for (int32_t swap = 0; swap <= 1; swap++) {
+    uint32_t out[kN];
+    memcpy(out, row, sizeof(out));
+    HWY_DYNAMIC_DISPATCH(GammaColorFilterRowKernel)
+    (out, kN, lut, scale_table, swap);
+    for (size_t i = 0; i < kN; i++) {
+      const uint32_t src = swap != 0 ? PMColorSwapRB(row[i]) : row[i];
+      const uint32_t a = src >> 24;
+      const uint32_t scale = scale_table[a];
+      const uint32_t r = lut[(scale * ((src >> 16) & 0xff) + (1 << 23)) >> 24];
+      const uint32_t g = lut[(scale * ((src >> 8) & 0xff) + (1 << 23)) >> 24];
+      const uint32_t b = lut[(scale * (src & 0xff) + (1 << 23)) >> 24];
+      uint32_t expect = a << 24;
+      expect |= MulDiv255Round(r, a) << 16;
+      expect |= MulDiv255Round(g, a) << 8;
+      expect |= MulDiv255Round(b, a);
+      const uint32_t want = swap != 0 ? PMColorSwapRB(expect) : expect;
+      if (out[i] != want) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 constexpr int32_t kStagedChunk = 512;
 constexpr int32_t kMaxExactBlitCoord = 16384;
 
@@ -1702,6 +1807,8 @@ bool ValidateColorFilterParams(const ColorFilterParams& cf) {
   }
   return false;
 }
+
+}  // namespace
 
 void ApplyColorFilterRow(uint32_t* pixels_mem, size_t count,
                          const ColorFilterParams& cf, bool dst_bgra) {
@@ -1825,8 +1932,6 @@ void BlendStagedMaskChunk(BlendMode mode, uint8_t* dst, const uint8_t* src,
   }
   apply_mask(dst, reinterpret_cast<const uint8_t*>(blended), mask_row, n);
 }
-
-}  // namespace
 
 bool Validate() {
   // Run the check once through Available(); Validate itself triggers it.
@@ -3165,6 +3270,29 @@ bool TintShadowRows(uint8_t* dst_base, size_t row_bytes, int32_t width,
     (dst_base + static_cast<size_t>(y) * row_bytes, static_cast<size_t>(width),
      rgb_word, color_a);
   }
+  return true;
+}
+
+bool ApplyMatrixColorFilterRow(uint32_t* pixels_mem, size_t count,
+                               const int16_t* matrix, bool dst_bgra) {
+  // Same contract as FillSolidSpans: the caller checked the SWContext accel
+  // gate.
+  if (!Available() || pixels_mem == nullptr || matrix == nullptr ||
+      count == 0) {
+    return false;
+  }
+  HWY_DYNAMIC_DISPATCH(MatrixColorFilterRowKernel)
+  (pixels_mem, count, matrix, GetUnPreMultiplyScaleTable(), dst_bgra ? 0 : 1);
+  return true;
+}
+
+bool ApplyGammaColorFilterRow(uint32_t* pixels_mem, size_t count,
+                              const uint8_t* lut, bool dst_bgra) {
+  if (!Available() || pixels_mem == nullptr || lut == nullptr || count == 0) {
+    return false;
+  }
+  HWY_DYNAMIC_DISPATCH(GammaColorFilterRowKernel)
+  (pixels_mem, count, lut, GetUnPreMultiplyScaleTable(), dst_bgra ? 0 : 1);
   return true;
 }
 

@@ -111,6 +111,18 @@ class MatrixColorFilter : public ColorFilterBase {
   }
   explicit MatrixColorFilter(const int16_t row_major[20]) {}
 
+  // The CPU OnFilterColor math quantizes to these int16 coefficients
+  // ((int16_t)(f * 255)) and truncates - the SIMD row kernel replicates
+  // exactly this form, not the float GetMatrix below. Row-major
+  // [out channel][cR, cG, cB, cA, offset].
+  const int16_t* GetMatrixI16() const {
+#ifdef SKITY_CPU
+    return &matrix_i16_[0][0];
+#else
+    return nullptr;
+#endif
+  }
+
   std::tuple<Matrix, Vec4> GetMatrix() {
     auto& m = matrix_;
     auto matrix_mul = Matrix{
@@ -147,6 +159,10 @@ class SRGBGammaColorFilter : public ColorFilterBase {
   explicit SRGBGammaColorFilter(ColorFilterType type) : type_(type) {}
 #ifdef SKITY_CPU
   PMColor OnFilterColor(PMColor c) const override;
+
+  // The shared 256-entry straight-channel table OnFilterColor looks up; the
+  // SIMD row kernel gathers from the same bytes.
+  const uint8_t* GetTable() const;
 #endif
   ColorFilterType GetType() const override { return type_; }
 

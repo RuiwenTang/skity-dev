@@ -1779,6 +1779,50 @@ return false)+ `SWAccel.MorphologyCanvasAccelMatchesLegacy`
 SWStackBlur::Blur 的行带/列带模式即可);morphology 无 golden
 基线(如需锁定跨端行为可后补 software-only 用例)。
 
+### ColorFilter(Matrix/Gamma/Compose)行内核闭环(2026-12-07)
+
+kCallback 路径原为加速 fetch/blend 中间夹的逐像素标量
+`FilterColor` 回调(sw_span_brush.cc 两个 RGBA/BGRA trampoline)。
+本次换成**阶段遍历器 + 两个位精确 SIMD 行内核**:
+
+- **MatrixColorFilterRowKernel**:u32-lane/像素;标量 OnFilterColor 是
+  纯整数(int16 系数 `(int16)(f*255)`、int32 累加、截断 `/255`+偏移
+  +clamp)——unpremul 走 `GetUnPreMultiplyScaleTable()`(新导出
+  g_table_),值索引 gather 在本仓库各 target 均无向量指令,经栈往返
+  批量取(4 向量共享一次,摊平 store-forward 延迟);**截断 /255 用
+  两段式 i32 魔数**:`x/255 = 257·hi + (hi+lo)/255`(65536=255·257+1),
+  `(t·32897)>>23` 在 t≤66044(全部可达域)精确、首失败点 66299,
+  乘积 2.17e9 恰装 u32——fuse 对整个 t 域穷举证明;纯 32-bit 无加宽。
+- **GammaColorFilterRowKernel**:共享 256 项 u8 表(`GetTable()` 新
+  访问器,指针同一性保证与标量同字节)+ alpha 直通 + RoundMul 重
+  premul。
+- **遍历器在 CPU 侧**(sw_span_brush.cc,SKITY_CPU 可见访问器):
+  Blend 阶段→既有 `ApplyColorFilterRow`(新导出)、Matrix/Gamma→
+  新入口 `ApplyMatrixColorFilterRow`/`ApplyGammaColorFilterRow`、
+  Compose→`GetFilters()` inner→outer 递归、未知→标量 FilterColor。
+  skity_sw_accel 不定义 SKITY_CPU(ColorFilter 类布局守卫),故
+  sw_accel 侧验证器用纯数学本地镜像(int16 矩阵+任意测试 LUT,
+  与内核共享同一表指针)做 A/B。
+- gradient 的 512 项 LUT 烘焙同走遍历器(每 draw 一次,顺带受益)。
+
+**实测**(arm64 NEON,256×256 目标 200×200 图像绘制 + matrix 滤镜,
+`BM_SWImageColorFilter*`):HEAD 的标量回调路径 **617μs**;内核后
+**301μs(2.05×)**;全标量 legacy 279μs——内核路径距整条标量回退
+仅差 8%(NEON 仅 4 lane u32,ILP 受限),AVX2/512 宽度 2-4×后为明确
+净赢(部署主战场 x86)。逐位一致:38/38 SWAccel(含既有
+`ColorFilterCanvasAccelMatchesLegacy` 图像行容差 0 自动覆盖)+
+新 `ColorFilterMatrixGammaRowsMatchScalar`。
+
+**顺带发现(登记)**:带 filter 的 staged 路径本身有可观开销——
+标量回调版 617μs 比全标量 brush 281μs 还慢 2.2×(kBlend 走内核时
+仅 106μs@512²,说明是 filter-in-loop 的 staged 引擎 detour +
+回调间接成本);kernel 化已吸收大半,残余 staged 开销的进一步
+归因(fused 内核旁路/prepare 行成本)登记为后续。
+
+**遗留登记**:staged filter 路径残余开销归因;内核软流水(4 独立
+向量交错隐藏 NEON 延迟链);gamma 的 LUT gather 在 128-bit 上与
+标量近持平,仅宽 target 受益。
+
 ## 7. 性能预期(机制推算,待 M1 实测校准)
 
 > **校准状态(2026-11)**:以下为开工前的机制推算,现在有实测锚点了。

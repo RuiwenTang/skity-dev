@@ -23,6 +23,7 @@
 #include <skity/text/text_blob.hpp>
 #include <vector>
 
+#include "src/effect/color_filter_base.hpp"
 #include "src/graphic/bitmap_sampler.hpp"
 #include "src/graphic/blend_mode_priv.hpp"
 #include "src/graphic/color_priv.hpp"
@@ -3256,6 +3257,80 @@ TEST(SWAccel, MorphologyCanvasAccelMatchesLegacy) {
     ASSERT_EQ(lp[i], ap[i])
         << "pixel " << i << " (x " << (i % kW) << ", y " << (i / kW) << ")"
         << std::hex << ": legacy " << lp[i] << " accel " << ap[i];
+  }
+}
+
+// The Matrix / SRGBGamma row kernels against the scalar FilterColor chain:
+// coefficient sets that stress the int16 quantization, the truncating /255
+// and both clamp directions, rows past the vector and across the tail, both
+// destination word orders. Bit-exact. (The stage walk - Blend arms, Compose
+// ordering - rides the same kernels and is covered end-to-end by
+// ColorFilterCanvasAccelMatchesLegacy above.)
+TEST(SWAccel, ColorFilterMatrixGammaRowsMatchScalar) {
+  ASSERT_TRUE(skity::sw_accel::Validate());
+  constexpr int32_t kN = 73;
+  uint32_t state = 0x5d3a81cfu;
+  std::vector<uint32_t> row(kN);
+  for (auto& w : row) {
+    w = NextRandom(state);
+    if ((NextRandom(state) % 8) == 0) {
+      // premul-legal words and transparent/opaque edges
+      const uint32_t a = NextRandom(state) % 256;
+      const uint32_t c = a == 0 ? 0 : NextRandom(state) % (a + 1);
+      w = (a << 24) | (c << 16) | (c << 8) | c;
+    }
+  }
+
+  const float kMatrices[][20] = {
+      {1.f, 0.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f,
+       0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f},
+      {0.7f, -0.2f, 0.1f, 0.f,  10.f, -0.3f, 0.9f, -0.1f, 0.f, -20.f,
+       0.1f, -0.2f, 0.8f, 0.1f, 5.f,  0.f,   0.f,  0.f,   1.f, 0.f},
+      {128.4f, 0.f, 0.f,   0.f,   -16000.f, 0.f,  -128.4f, 0.f,  0.f,   16000.f,
+       0.f,    0.f, 64.2f, 64.2f, -8000.f,  0.5f, 0.5f,    0.5f, -1.5f, 127.f},
+  };
+  for (const auto& matrix : kMatrices) {
+    // Constructed directly: the factory folds the identity matrix to
+    // nullptr, and the identity is a valid A/B arm here.
+    const skity::MatrixColorFilter filter(matrix);
+    const int16_t* matrix_i16 = filter.GetMatrixI16();
+    ASSERT_NE(matrix_i16, nullptr);
+    for (bool dst_bgra : {false, true}) {
+      std::vector<uint32_t> actual = row;
+      ASSERT_TRUE(skity::sw_accel::ApplyMatrixColorFilterRow(
+          actual.data(), kN, matrix_i16, dst_bgra));
+      for (int32_t i = 0; i < kN; i++) {
+        const uint32_t src = dst_bgra ? row[i] : skity::PMColorSwapRB(row[i]);
+        const uint32_t expect = filter.FilterColor(src);
+        const uint32_t want = dst_bgra ? expect : skity::PMColorSwapRB(expect);
+        ASSERT_EQ(want, actual[i])
+            << "matrix filter word " << i << " bgra " << dst_bgra << std::hex
+            << " want " << want << " actual " << actual[i];
+      }
+    }
+  }
+
+  const auto kGammas = std::vector<std::shared_ptr<skity::ColorFilter>>{
+      skity::ColorFilters::LinearToSRGBGamma(),
+      skity::ColorFilters::SRGBToLinearGamma()};
+  for (const auto& filter : kGammas) {
+    ASSERT_NE(filter, nullptr);
+    const uint8_t* table =
+        static_cast<skity::SRGBGammaColorFilter*>(As_CFB(filter.get()))
+            ->GetTable();
+    for (bool dst_bgra : {false, true}) {
+      std::vector<uint32_t> actual = row;
+      ASSERT_TRUE(skity::sw_accel::ApplyGammaColorFilterRow(actual.data(), kN,
+                                                            table, dst_bgra));
+      for (int32_t i = 0; i < kN; i++) {
+        const uint32_t src = dst_bgra ? row[i] : skity::PMColorSwapRB(row[i]);
+        const uint32_t expect = filter->FilterColor(src);
+        const uint32_t want = dst_bgra ? expect : skity::PMColorSwapRB(expect);
+        ASSERT_EQ(want, actual[i])
+            << "gamma filter word " << i << " bgra " << dst_bgra << std::hex
+            << " want " << want << " actual " << actual[i];
+      }
+    }
   }
 }
 

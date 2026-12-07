@@ -64,8 +64,9 @@ SW_ACCEL_API bool IsEnabled();
 // src_pm is a PMColor word (0xAARRGGBB).
 // Spans are clamped to [0, width) x [0, height) like SWSpanBrush::Brush.
 //
-// Supported modes today: every Porter-Duff coeff mode (kClear through
-// kScreen, including the kDst no-op). The caller must gate on
+// Supported modes today: every BlendMode (kClear through kLuminosity,
+// including the kDst no-op); the separable advanced and HSL modes ride the
+// same SolidRun* kernel table. The caller must gate on
 // SWContext::AccelEnabled() first (the kernels do not read the context
 // themselves). Returns false (and does nothing) when the mode is
 // unsupported or the accelerator is unavailable (Validate fuse), in which
@@ -289,8 +290,10 @@ enum class ColorFilterKind : uint8_t {
   // executed in SIMD through the existing SolidRun* kernels.
   kBlend = 1,
   // Arbitrary ColorFilter (Matrix / SRGBGamma / Compose): runs an in-place
-  // row callback on the staged buffer while image fetch and destination blend
-  // stay accelerated.
+  // row callback on the staged buffer while image fetch and destination
+  // blend stay accelerated. The CPU brush installs a stage walk that runs
+  // the Matrix / SRGBGamma kernels below per stage - bit-exact with the
+  // scalar chain.
   kCallback = 2,
 };
 
@@ -302,6 +305,29 @@ struct ColorFilterParams {
                    const void* ctx) = nullptr;
   const void* callback_ctx = nullptr;
 };
+
+// Runs one ColorFilterParams stage over `count` in-place words in
+// destination order (kRGBA memory words swap R/B against the PMColor
+// convention, kBGRA words are already 0xAARRGGBB). The kBlend arm dispatches
+// the SolidRun* kernels; the kCallback arm invokes the caller's row
+// callback under the same contract.
+void ApplyColorFilterRow(uint32_t* pixels_mem, size_t count,
+                         const ColorFilterParams& cf, bool dst_bgra);
+
+// MatrixColorFilter's scalar math as row kernels over `count` in-place
+// destination-order words: matrix is the filter's row-major int16 form
+// ([out channel][cR, cG, cB, cA, offset], quantized as (int16_t)(f * 255)),
+// lut the filter's shared 256-entry straight-channel table. Bit-exact with
+// the scalar OnFilterColor chain (the UnPreMultiply reciprocal table, the
+// truncating /255, the clamp order). The caller must gate on
+// SWContext::AccelEnabled() first; returns false (without touching pixels)
+// when the accelerator is unavailable (Validate fuse), in which case the
+// caller runs its scalar fallback.
+bool ApplyMatrixColorFilterRow(uint32_t* pixels_mem, size_t count,
+                               const int16_t* matrix, bool dst_bgra);
+
+bool ApplyGammaColorFilterRow(uint32_t* pixels_mem, size_t count,
+                              const uint8_t* lut, bool dst_bgra);
 
 // Precomputed, POD description of one image draw, built by the software
 // brush from the shader's pixmap, transform and sampling options. The

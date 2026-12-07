@@ -618,6 +618,80 @@ class AcceleratedGradientColorBrush : public GradientColorBrush {
 #endif
 
 #ifdef SKITY_SW_ACCEL
+namespace {
+
+// Stage walk over one ColorFilter: Blend stages ride the SolidRun* kernels
+// through ApplyColorFilterRow, Matrix / SRGBGamma stages ride their SIMD
+// row kernels, Compose walks its flattened inner-first stage list, and
+// anything unrecognized keeps the scalar FilterColor loop. Every stage
+// boundary reproduces the scalar chain's intermediate premul quantization,
+// so all arms are bit-exact with ColorFilter::FilterColor.
+void ApplyColorFilterStages(uint32_t* pixels_mem, size_t count,
+                            const ColorFilter* filter, bool dst_bgra) {
+  const ColorFilterBase* base = As_CFB(filter);
+  switch (base->GetType()) {
+    case ColorFilterType::kBlend: {
+      auto* blend_cf = static_cast<const BlendColorFilter*>(base);
+      sw_accel::ColorFilterParams params;
+      params.kind = sw_accel::ColorFilterKind::kBlend;
+      params.blend_color_pm = blend_cf->GetPMColor();
+      params.blend_mode = blend_cf->GetBlendMode();
+      sw_accel::ApplyColorFilterRow(pixels_mem, count, params, dst_bgra);
+      return;
+    }
+    case ColorFilterType::kMatrix:
+      if (sw_accel::ApplyMatrixColorFilterRow(
+              pixels_mem, count,
+              static_cast<const MatrixColorFilter*>(base)->GetMatrixI16(),
+              dst_bgra)) {
+        return;
+      }
+      break;
+    case ColorFilterType::kLinearToSRGBGamma:
+    case ColorFilterType::kSRGBToLinearGamma:
+      if (sw_accel::ApplyGammaColorFilterRow(
+              pixels_mem, count,
+              static_cast<const SRGBGammaColorFilter*>(base)->GetTable(),
+              dst_bgra)) {
+        return;
+      }
+      break;
+    case ColorFilterType::kCompose:
+      for (const ColorFilter* stage :
+           static_cast<const ComposeColorFilter*>(base)->GetFilters()) {
+        ApplyColorFilterStages(pixels_mem, count, stage, dst_bgra);
+      }
+      return;
+    default:
+      break;
+  }
+  for (size_t i = 0; i < count; i++) {
+    const uint32_t word = pixels_mem[i];
+    const PMColor src = dst_bgra ? word : PMColorSwapRB(word);
+    const PMColor out = filter->FilterColor(src);
+    pixels_mem[i] = dst_bgra ? out : PMColorSwapRB(out);
+  }
+}
+
+// The callback contract works on destination-order memory words;
+// FilterColor itself works in the PMColor convention, so the conversions
+// depend on the surface layout (identity for kBGRA).
+void ApplyColorFilterRowCallbackRGBA(uint32_t* pixels_mem, size_t count,
+                                     const void* ctx) {
+  ApplyColorFilterStages(pixels_mem, count,
+                         static_cast<const ColorFilter*>(ctx), false);
+}
+
+void ApplyColorFilterRowCallbackBGRA(uint32_t* pixels_mem, size_t count,
+                                     const void* ctx) {
+  ApplyColorFilterStages(pixels_mem, count,
+                         static_cast<const ColorFilter*>(ctx), true);
+}
+
+}  // namespace
+#endif
+
+#ifdef SKITY_SW_ACCEL
 bool BuildGradientDrawParams(Shader::GradientInfo const& info,
                              Shader::GradientType type,
                              Matrix const& device_to_local, float global_alpha,
@@ -776,7 +850,9 @@ bool BuildGradientDrawParams(Shader::GradientInfo const& info,
   }
   if (cf != nullptr) {
     // FilterColor works in the PMColor convention; the draw-local LUT
-    // lands back in the destination's word order.
+    // lands back in the destination's word order. The filter pass runs as
+    // one bulk row through the SIMD stage walk when the accelerator is up
+    // (bit-exact with the per-entry loop kept as the fallback).
     const bool bgra = p.lut_bgra != 0;
     const uint8_t ga = p.global_alpha;
     const PMColor opacity = ColorSetARGB(ga, ga, ga, ga);
@@ -786,8 +862,23 @@ bool BuildGradientDrawParams(Shader::GradientInfo const& info,
       if (ga != 255) {
         c = PMColorMul(c, opacity);
       }
-      c = cf->FilterColor(c);
-      (*lut_store)[i] = bgra ? c : PMColorSwapRB(c);
+      (*lut_store)[i] = c;
+    }
+#ifdef SKITY_SW_ACCEL
+    if (sw_accel::Available()) {
+      ApplyColorFilterStages(lut_store->data(), 512, cf, /*dst_bgra=*/true);
+    } else {
+#endif
+      for (int32_t i = 0; i < 512; i++) {
+        (*lut_store)[i] = cf->FilterColor((*lut_store)[i]);
+      }
+#ifdef SKITY_SW_ACCEL
+    }
+#endif
+    if (!bgra) {
+      for (int32_t i = 0; i < 512; i++) {
+        (*lut_store)[i] = PMColorSwapRB((*lut_store)[i]);
+      }
     }
     p.lut = lut_store->data();
     p.global_alpha = 255;
@@ -847,32 +938,6 @@ std::unique_ptr<GradientColorBrush> GradientColorBrush::MakeGradientColorBrush(
           spans, bitmap, color_filter, blend, info, type, global_alpha);
   }
 }
-
-#ifdef SKITY_SW_ACCEL
-namespace {
-
-// The callback contract works on destination-order memory words;
-// FilterColor itself works in the PMColor convention, so the conversions
-// depend on the surface layout (identity for kBGRA).
-void ApplyColorFilterRowCallbackRGBA(uint32_t* pixels_mem, size_t count,
-                                     const void* ctx) {
-  const auto* filter = static_cast<const ColorFilter*>(ctx);
-  for (size_t i = 0; i < count; i++) {
-    pixels_mem[i] =
-        PMColorSwapRB(filter->FilterColor(PMColorSwapRB(pixels_mem[i])));
-  }
-}
-
-void ApplyColorFilterRowCallbackBGRA(uint32_t* pixels_mem, size_t count,
-                                     const void* ctx) {
-  const auto* filter = static_cast<const ColorFilter*>(ctx);
-  for (size_t i = 0; i < count; i++) {
-    pixels_mem[i] = filter->FilterColor(pixels_mem[i]);
-  }
-}
-
-}  // namespace
-#endif
 
 PixmapBrush::PixmapBrush(std::vector<Span> const& spans, Bitmap* bitmap,
                          ColorFilter* color_filter, BlendMode blend,
@@ -983,6 +1048,9 @@ bool BuildImageDrawParams(Bitmap* texture, Matrix const& points_to_unit,
       p.color_filter.blend_color_pm = blend_cf->GetPMColor();
       p.color_filter.blend_mode = blend_cf->GetBlendMode();
     } else {
+      // Matrix / SRGBGamma / Compose: the callback is the stage walk above,
+      // which runs their SIMD row kernels bit-exactly with FilterColor and
+      // keeps the scalar chain as its own fallback.
       p.color_filter.kind = sw_accel::ColorFilterKind::kCallback;
       p.color_filter.callback = p.dst_bgra != 0
                                     ? &ApplyColorFilterRowCallbackBGRA
