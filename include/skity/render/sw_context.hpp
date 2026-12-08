@@ -123,11 +123,39 @@ class SKITY_API SWContext {
    */
   void SetMinParallelDrawArea(uint32_t area);
 
+  /**
+   * @brief Whether the accelerator's startup known-answer check is skipped.
+   *
+   * Off by default. The check (sw_accel::Available) verifies that the
+   * dispatched SIMD kernels reproduce the scalar reference within the
+   * approved per-family tolerances, and disables the accelerator for the
+   * process on any mismatch. Turning THIS on skips the check: the kernels
+   * then run unverified, so a malfunctioning SIMD target renders wrong
+   * pixels instead of falling back to the scalar path. Intended for
+   * deployments with fixed, pre-qualified hardware, or products that
+   * knowingly accept rendering deviation in exchange for keeping the
+   * accelerated path. Skipping still reports itself (a one-time warning;
+   * sw_accel::UnavailableReason() keeps a marker).
+   *
+   * @note Must be set before the first accelerated draw: the check runs
+   * once per process and later toggles have no effect.
+   * @return true when the known-answer check is skipped.
+   */
+  bool ValidateSkipped() const;
+
+  /**
+   * @brief Skips or restores the accelerator's startup known-answer check.
+   *
+   * @param skipped true to run the SIMD kernels without the startup check.
+   */
+  void SetValidateSkipped(bool skipped);
+
  private:
   SWContext();
 
   std::atomic<bool> accel_enabled_{true};
   std::atomic<bool> parallel_enabled_{true};
+  std::atomic<bool> validate_skipped_{false};
   std::atomic<uint32_t> thread_count_{0};
   std::atomic<uint32_t> min_parallel_draw_area_{0};
 };

@@ -41,6 +41,32 @@ bool Validate();
 // when this returns false.
 bool Available();
 
+// Observability for the fuse: the stage name of the failed known-answer
+// check, or nullptr while the dispatched kernels are healthy (a first query
+// runs the check). A trip also LOGEs once - stage plus the dispatched SIMD
+// target - and aborts in debug builds; release builds keep the silent
+// scalar fallback. With SetValidateSkipped(true) the marker reads
+// "validation skipped by request" instead.
+const char* UnavailableReason();
+
+// Name of the SIMD target Highway dispatched this process to (e.g. "AVX2",
+// "NEON"), for diagnostics and telemetry next to UnavailableReason().
+const char* DispatchedSimdTargetName();
+
+// Escape hatch for deployments that accept running the SIMD kernels without
+// the startup known-answer check: fixed pre-qualified hardware, or products
+// that knowingly trade the correctness safety net for keeping the
+// accelerated path. With the check skipped, a malfunctioning SIMD target
+// renders wrong pixels instead of falling back to the scalar path (a trip
+// is NOT a small-tolerance issue - per-family tolerances are already part
+// of the checks). The skip reports itself (one warning; UnavailableReason
+// keeps a marker). Must be set before the first accelerated draw - the
+// check runs once per process and later toggles have no effect. Thin
+// delegate over SWContext::SetValidateSkipped/ValidateSkipped, defined in
+// the skity target like SetEnabled (one mirror per process).
+SW_ACCEL_API void SetValidateSkipped(bool skipped);
+SW_ACCEL_API bool ValidateSkipped();
+
 // Dev/testing facility: process-global runtime switch for the accelerated
 // path, on by default. A thin delegate over the process-wide SWContext
 // singleton (SWContext::Get()->SetAccelEnabled/AccelEnabled), kept as an

@@ -11,17 +11,21 @@
 #include "src/render/sw/accel/sw_accel.hpp"
 
 #include <hwy/foreach_target.h>
+#include <hwy/per_target.h>
+#include <hwy/targets.h>
 
 #include <cmath>
 #include <cstring>
 #include <limits>
 #include <mutex>
 #include <skity/graphic/color_space.hpp>
+#include <skity/render/sw_context.hpp>
 #include <vector>
 
 #include "src/graphic/blend_mode_priv.hpp"
 #include "src/graphic/color_priv.hpp"
 #include "src/graphic/color_transform.hpp"
+#include "src/logging.hpp"
 #include "src/render/sw/accel/sw_accel_kernels.cc"
 
 namespace skity {
@@ -943,6 +947,25 @@ bool ValidateMasks() {
 
 std::once_flag g_validate_once;
 bool g_available = false;
+// Stage name of the failed known-answer check, nullptr while healthy.
+// Written inside the call_once and read after Available() returns - the
+// once_flag provides the happens-before, like g_available itself.
+const char* g_unavailable_reason = nullptr;
+
+// Records a failed known-answer stage and makes the trip observable: a
+// one-time LOGE naming the stage and the dispatched SIMD target, plus a
+// debug-build abort so regressions surface immediately instead of as a
+// silent performance loss (release builds keep the scalar fallback; the
+// message keeps CHECK's own SKITY_LOG gating).
+void TripValidate(const char* stage) {
+  g_unavailable_reason = stage;
+  LOGE(
+      "[skity::sw_accel] SIMD accelerator disabled: the '{}' known-answer "
+      "check failed on dispatch target {}; falling back to the scalar path "
+      "for the rest of this process.",
+      stage, hwy::TargetName(hwy::DispatchedTarget()));
+  DEBUG_CHECK(stage == nullptr);
+}
 
 bool ValidateGradients();
 bool ValidateGradientModes();
@@ -956,6 +979,21 @@ bool ValidateColorFilterProgram();
 bool ValidateColorTransform();
 
 void ValidateOnce() {
+  // Opt-out switch (SWContext::ValidateSkipped, exposed as the exported
+  // sw_accel::SetValidateSkipped): run the kernels without the known-answer
+  // check. A trip does not mean slightly-off rounding - the per-family
+  // tolerances are already part of the checks - it means the dispatched
+  // kernels are malfunctioning, so skipping trades the safety net (and the
+  // scalar fallback) for keeping the accelerated path. The skip reports
+  // itself: one warning here, a marker in UnavailableReason().
+  if (SWContext::Get()->ValidateSkipped()) {
+    g_available = true;
+    g_unavailable_reason = "validation skipped by request";
+    LOGW(
+        "[skity::sw_accel] known-answer validation skipped by request; "
+        "SIMD kernels run unverified.");
+    return;
+  }
   // Same deterministic pattern shape as the unit tests: rows longer than a
   // vector plus tail, and alpha edges (0, 128, 255). Dispatches the kernels
   // directly - going through FillSolidSpans would re-enter this call_once.
@@ -1019,7 +1057,7 @@ void ValidateOnce() {
                PMColorToMemWord(src_pm, bgra));
         for (size_t i = 0; i < 71; i++) {
           if (out[i] != ReferenceBlend(mode, src_pm, dst[i], 255, bgra)) {
-            return;
+            return TripValidate("solid blend-mode kernel table");
           }
           out[i] = dst[i];
         }
@@ -1038,7 +1076,7 @@ void ValidateOnce() {
           for (size_t i = 0; i < 71; i++) {
             if (out[i] != ReferenceBlend(BlendMode::kSrcOver, src_pm, dst[i],
                                          cover, bgra)) {
-              return;
+              return TripValidate("solid SrcOver cover kernel");
             }
             out[i] = dst[i];
           }
@@ -1064,7 +1102,7 @@ void ValidateOnce() {
             ApplyCoverage(PMColorSwapRB(blended[i]), PMColorSwapRB(dst[i]),
                           static_cast<uint8_t>(cover)));
         if (out[i] != expect) {
-          return;
+          return TripValidate("ApplyCoverRunKernel");
         }
       }
     }
@@ -1088,7 +1126,7 @@ void ValidateOnce() {
       if (out[i] != ReferenceBlend(BlendMode::kSrcOver,
                                    PMColorSwapRB(var_src[i]), dst[i], 255,
                                    false)) {
-        return;
+        return TripValidate("VariableRunSrcOverKernel");
       }
     }
     for (uint32_t cover : {0u, 1u, 128u, 254u}) {
@@ -1099,7 +1137,7 @@ void ValidateOnce() {
         if (out[i] != ReferenceBlend(BlendMode::kSrcOver,
                                      PMColorSwapRB(var_src[i]), dst[i],
                                      static_cast<uint8_t>(cover), false)) {
-          return;
+          return TripValidate("VariableRunSrcOverCoverKernel");
         }
       }
     }
@@ -1127,7 +1165,7 @@ void ValidateOnce() {
               expect = PMColorSwapRB(expect);
             }
             if (out[i] != expect) {
-              return;
+              return TripValidate("PrepareBlitRowKernel");
             }
           }
         }
@@ -1135,14 +1173,44 @@ void ValidateOnce() {
     }
   }
   // Every stage must pass before the accelerator is marked available: a
-  // stage's `return false` keeps g_available false, so the renderer falls
-  // back to the scalar path for the whole process.
-  if (!ValidateGradients() || !ValidateImages() || !ValidateMasks() ||
-      !ValidateGradientModes() || !ValidateStackBlur() ||
-      !ValidateCoverageOps() || !ValidateShaderMasks() ||
-      !ValidateShadowTint() || !ValidateMorphology() || !ValidateMipBox() ||
-      !ValidateColorFilterProgram() || !ValidateColorTransform()) {
-    return;
+  // stage's false return trips the fuse, so the renderer falls back to the
+  // scalar path for the whole process. Each check names its kernel family
+  // so a trip is observable (see TripValidate / UnavailableReason).
+  if (!ValidateGradients()) {
+    return TripValidate("gradient fetch/blend kernels");
+  }
+  if (!ValidateImages()) {
+    return TripValidate("image fetch/blend kernels");
+  }
+  if (!ValidateMasks()) {
+    return TripValidate("glyph mask kernels");
+  }
+  if (!ValidateGradientModes()) {
+    return TripValidate("gradient staged-mode engines");
+  }
+  if (!ValidateStackBlur()) {
+    return TripValidate("StackBlur kernels");
+  }
+  if (!ValidateCoverageOps()) {
+    return TripValidate("coverage row ops");
+  }
+  if (!ValidateShaderMasks()) {
+    return TripValidate("shader mask pipelines");
+  }
+  if (!ValidateShadowTint()) {
+    return TripValidate("drop-shadow tint kernel");
+  }
+  if (!ValidateMorphology()) {
+    return TripValidate("morphology kernels");
+  }
+  if (!ValidateMipBox()) {
+    return TripValidate("mipmap box kernel");
+  }
+  if (!ValidateColorFilterProgram()) {
+    return TripValidate("ColorFilter row kernels");
+  }
+  if (!ValidateColorTransform()) {
+    return TripValidate("color transform block");
   }
   g_available = true;
 }
@@ -2317,6 +2385,17 @@ bool Validate() {
 bool Available() {
   std::call_once(g_validate_once, ValidateOnce);
   return g_available;
+}
+
+const char* UnavailableReason() {
+  // Runs the fuse on a first query; the reason stays null while the
+  // dispatched kernels are healthy.
+  Available();
+  return g_unavailable_reason;
+}
+
+const char* DispatchedSimdTargetName() {
+  return hwy::TargetName(hwy::DispatchedTarget());
 }
 
 bool SupportsSolidMode(BlendMode mode) {

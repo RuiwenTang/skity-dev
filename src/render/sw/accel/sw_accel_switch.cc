@@ -24,5 +24,11 @@ void SetEnabled(bool enabled) { SWContext::Get()->SetAccelEnabled(enabled); }
 
 bool IsEnabled() { return SWContext::Get()->AccelEnabled(); }
 
+void SetValidateSkipped(bool skipped) {
+  SWContext::Get()->SetValidateSkipped(skipped);
+}
+
+bool ValidateSkipped() { return SWContext::Get()->ValidateSkipped(); }
+
 }  // namespace sw_accel
 }  // namespace skity

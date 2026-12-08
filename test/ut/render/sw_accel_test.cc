@@ -135,6 +135,29 @@ TEST(SWAccel, ValidatePasses) {
   EXPECT_TRUE(skity::sw_accel::Available());
 }
 
+TEST(SWAccel, FuseObservabilityReportsHealthyState) {
+  // A healthy fuse leaves no failure reason and names the dispatched SIMD
+  // target (the tripped arm - one LOGE plus a debug abort - cannot be
+  // injected without a test hook, so it stays covered by the fuse itself).
+  EXPECT_EQ(nullptr, skity::sw_accel::UnavailableReason());
+  const char* target = skity::sw_accel::DispatchedSimdTargetName();
+  ASSERT_NE(nullptr, target);
+  EXPECT_NE('\0', target[0]);
+}
+
+TEST(SWAccel, ValidateSkipSwitchRoundTrips) {
+  // Pure flag round-trip over the exported delegates; the fuse itself has
+  // already run in this process (declaration order is not something to rely
+  // on), and the switch only takes effect before the first accelerated
+  // draw, so the behavioral skip path stays covered by its code review and
+  // the LOGW/marker it emits when used.
+  EXPECT_FALSE(skity::sw_accel::ValidateSkipped());
+  skity::sw_accel::SetValidateSkipped(true);
+  EXPECT_TRUE(skity::sw_accel::ValidateSkipped());
+  skity::sw_accel::SetValidateSkipped(false);
+  EXPECT_FALSE(skity::sw_accel::ValidateSkipped());
+}
+
 TEST(SWAccel, SolidSpansMatchScalarReference) {
   uint32_t state = 0x9e3779b9u;
   // Every blend mode, kClear through kLuminosity: coeff modes in integer

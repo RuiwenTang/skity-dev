@@ -62,4 +62,12 @@ void SWContext::SetMinParallelDrawArea(uint32_t area) {
   min_parallel_draw_area_.store(area, std::memory_order_relaxed);
 }
 
+bool SWContext::ValidateSkipped() const {
+  return validate_skipped_.load(std::memory_order_relaxed);
+}
+
+void SWContext::SetValidateSkipped(bool skipped) {
+  validate_skipped_.store(skipped, std::memory_order_relaxed);
+}
+
 }  // namespace skity
